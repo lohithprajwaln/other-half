@@ -134,10 +134,17 @@ async function startServer(): Promise<void> {
       res.status(404).json({error: 'Booth session not found.'});
       return;
     }
-    const body = req.body as {rightPhotos?: unknown; filterId?: unknown};
+    const body = req.body as {
+      leftPhotos?: unknown;
+      rightPhotos?: unknown;
+      filterId?: unknown;
+    };
     if (!isValidPhotoArray(body?.rightPhotos)) {
       res.status(400).json({error: 'Expected 4 valid image data URLs.'});
       return;
+    }
+    if (isValidPhotoArray(body?.leftPhotos)) {
+      existing.leftPhotos = body.leftPhotos;
     }
     existing.rightPhotos = body.rightPhotos;
     if (body.filterId) {

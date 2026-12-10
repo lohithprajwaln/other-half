@@ -63,7 +63,10 @@ export default function App() {
   const [filterId, setFilterId] = useState<FilterId>('noir');
   const [showGuide, setShowGuide] = useState(true);
 
-  const [activePoseIndex, setActivePoseIndex] = useState<number | null>(null);
+  const [activeSlot, setActiveSlot] = useState<{
+    side: 'left' | 'right';
+    index: number;
+  } | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flashSlot, setFlashSlot] = useState<{
     side: 'left' | 'right';
@@ -102,14 +105,17 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
   const advanceTimerRef = useRef<number | null>(null);
+  const captureTokenRef = useRef(0);
   const fallbackFileRef = useRef<HTMLInputElement | null>(null);
 
   const leftPhotosRef = useRef(leftPhotos);
   const rightPhotosRef = useRef(rightPhotos);
   const filterIdRef = useRef(filterId);
+  const sessionIdRef = useRef(sessionId);
   leftPhotosRef.current = leftPhotos;
   rightPhotosRef.current = rightPhotos;
   filterIdRef.current = filterId;
+  sessionIdRef.current = sessionId;
 
   // Restore user-uploaded custom audio from IndexedDB if present
   useEffect(() => {
@@ -341,26 +347,50 @@ export default function App() {
     }
   }, []);
 
-  const findVisibleVideo = (): HTMLVideoElement | null => {
+  const findSlotVideo = (
+    side: 'left' | 'right',
+    index: number,
+  ): HTMLVideoElement | null => {
+    const exact = document.querySelector<HTMLVideoElement>(
+      `video[data-slot="${side}-${index}"]`,
+    );
+    if (exact && exact.srcObject) return exact;
     const videos = Array.from(document.querySelectorAll('video'));
     return (
       videos.find((v) => v.srcObject && v.readyState >= 2) ??
-      videos[0] ??
+      videos.find((v) => v.srcObject) ??
+      exact ??
       null
     );
   };
 
   const finishHalfCapture = useCallback(
-    async (side: 'left' | 'right', updatedPhotos: (string | null)[]) => {
+    async (
+      side: 'left' | 'right',
+      updatedPhotos: (string | null)[],
+      token: number,
+    ) => {
+      if (token !== captureTokenRef.current) return;
       clearTimers();
-      setActivePoseIndex(null);
+      setActiveSlot(null);
       setCountdown(null);
       stopCamera();
 
       const completed = updatedPhotos.map((p) => p ?? '');
-      if (side === 'left') {
+      const rightCompleted = rightPhotosRef.current.map((p) => p ?? '');
+      const leftCompleted = leftPhotosRef.current.map((p) => p ?? '');
+      const bothHalvesComplete =
+        side === 'right'
+          ? leftPhotosRef.current.every(Boolean) && completed.every(Boolean)
+          : completed.every(Boolean) && rightPhotosRef.current.every(Boolean);
+
+      if (side === 'left' && !bothHalvesComplete) {
         setSavingSession(true);
         const result = await createBoothSession(completed, filterIdRef.current);
+        if (token !== captureTokenRef.current) {
+          setSavingSession(false);
+          return;
+        }
         setSessionId(result.session.id);
         setShareUrl(result.shareUrl);
         setSyncMode(result.syncMode);
@@ -368,34 +398,107 @@ export default function App() {
         setMode('share-ready');
       } else {
         setSavingSession(true);
-        if (sessionId) {
+        const activeSessionId = sessionIdRef.current;
+        if (activeSessionId) {
           await completeBoothSession(
-            sessionId,
-            completed,
-            leftPhotosRef.current.map((p) => p ?? ''),
+            activeSessionId,
+            side === 'right' ? completed : rightCompleted,
+            side === 'left' ? completed : leftCompleted,
             filterIdRef.current,
           );
+        }
+        if (token !== captureTokenRef.current) {
+          setSavingSession(false);
+          return;
         }
         setSavingSession(false);
         setMode('printing');
         sfxEngine.playPaperFeed();
         advanceTimerRef.current = window.setTimeout(() => {
+          if (token !== captureTokenRef.current) return;
           setMode('final');
         }, 2250);
       }
     },
-    [clearTimers, sessionId, stopCamera],
+    [clearTimers, stopCamera],
   );
 
   const runPoseCountdown = useCallback(
-    (side: 'left' | 'right', index: number, singleShotOnly = false) => {
+    (
+      side: 'left' | 'right',
+      index: number,
+      singleShotOnly: boolean,
+      token: number,
+    ) => {
+      if (token !== captureTokenRef.current) return;
       clearTimers();
-      setActivePoseIndex(index);
+      setActiveSlot({side, index});
       setCountdown(3);
       sfxEngine.playCountdownTick(false);
 
       let remaining = 3;
+
+      const captureWhenReady = (attemptsLeft: number) => {
+        if (token !== captureTokenRef.current) return;
+        const video = findSlotVideo(side, index);
+        if (
+          (!video || video.readyState < 2 || video.videoWidth === 0) &&
+          attemptsLeft > 0
+        ) {
+          countdownTimerRef.current = window.setTimeout(() => {
+            captureWhenReady(attemptsLeft - 1);
+          }, 80);
+          return;
+        }
+
+        const captured = video ? captureVideoFrameRaw(video, true) : null;
+        if (!captured) {
+          setCountdown(null);
+          return;
+        }
+
+        sfxEngine.playShutter();
+        setFlashSlot({side, index});
+        window.setTimeout(() => setFlashSlot(null), 380);
+
+        const next =
+          side === 'left'
+            ? [...leftPhotosRef.current]
+            : [...rightPhotosRef.current];
+        next[index] = captured;
+
+        if (side === 'left') {
+          leftPhotosRef.current = next;
+          setLeftPhotos(next);
+        } else {
+          rightPhotosRef.current = next;
+          setRightPhotos(next);
+        }
+
+        advanceTimerRef.current = window.setTimeout(() => {
+          if (token !== captureTokenRef.current) return;
+          if (singleShotOnly) {
+            const firstEmpty = next.findIndex((item) => !item);
+            if (firstEmpty === -1) {
+              void finishHalfCapture(side, next, token);
+            } else {
+              runPoseCountdown(side, firstEmpty, false, token);
+            }
+          } else if (index < 3) {
+            const nextEmpty = next.findIndex((item, i) => i > index && !item);
+            if (nextEmpty !== -1) {
+              runPoseCountdown(side, nextEmpty, false, token);
+            } else if (next.every(Boolean)) {
+              void finishHalfCapture(side, next, token);
+            }
+          } else if (next.every(Boolean)) {
+            void finishHalfCapture(side, next, token);
+          }
+        }, 520);
+      };
+
       const step = () => {
+        if (token !== captureTokenRef.current) return;
         remaining -= 1;
         if (remaining > 0) {
           setCountdown(remaining);
@@ -405,68 +508,7 @@ export default function App() {
         }
 
         setCountdown(null);
-        const video = findVisibleVideo();
-        const captured = video ? captureVideoFrameRaw(video, true) : null;
-
-        if (!captured) {
-          return;
-        }
-
-        sfxEngine.playShutter();
-        setFlashSlot({side, index});
-        window.setTimeout(() => setFlashSlot(null), 380);
-
-        if (side === 'left') {
-          const next = [...leftPhotosRef.current];
-          next[index] = captured;
-          leftPhotosRef.current = next;
-          setLeftPhotos(next);
-
-          advanceTimerRef.current = window.setTimeout(() => {
-            if (singleShotOnly) {
-              const firstEmpty = next.findIndex((item) => !item);
-              if (firstEmpty === -1) {
-                void finishHalfCapture('left', next);
-              } else {
-                runPoseCountdown('left', firstEmpty, false);
-              }
-            } else if (index < 3) {
-              const nextEmpty = next.findIndex((item, i) => i > index && !item);
-              if (nextEmpty !== -1) {
-                runPoseCountdown('left', nextEmpty, false);
-              } else if (next.every(Boolean)) {
-                void finishHalfCapture('left', next);
-              }
-            } else if (next.every(Boolean)) {
-              void finishHalfCapture('left', next);
-            }
-          }, 550);
-        } else {
-          const next = [...rightPhotosRef.current];
-          next[index] = captured;
-          rightPhotosRef.current = next;
-          setRightPhotos(next);
-
-          advanceTimerRef.current = window.setTimeout(() => {
-            if (singleShotOnly) {
-              const firstEmpty = next.findIndex((item) => !item);
-              if (firstEmpty === -1) {
-                void finishHalfCapture('right', next);
-              } else {
-                runPoseCountdown('right', firstEmpty, false);
-              }
-            } else if (index < 3) {
-              const nextEmpty = next.findIndex((item, i) => i > index && !item);
-              if (nextEmpty !== -1) {
-                runPoseCountdown('right', nextEmpty, false);
-              } else if (next.every(Boolean)) {
-                void finishHalfCapture('right', next);
-              }
-            } else if (next.every(Boolean)) {
-              void finishHalfCapture('right', next);
-            }
-          }, 550);
-        }
+        captureWhenReady(15);
       };
 
       countdownTimerRef.current = window.setTimeout(step, 900);
@@ -475,7 +517,12 @@ export default function App() {
   );
 
   const handleStartCapture = async (side: 'left' | 'right') => {
+    clearTimers();
+    captureTokenRef.current += 1;
+    const token = captureTokenRef.current;
+
     setSessionError(null);
+    setCountdown(null);
     // Start user's uploaded audio track if present and not explicitly paused
     const audio = audioRef.current;
     if (audio && audioUrl && audio.paused && !userPausedRef.current) {
@@ -485,27 +532,35 @@ export default function App() {
         .catch(() => {});
     }
 
-    const targetMode: BoothMode =
-      side === 'left' ? 'capturing-left' : 'capturing-right';
-    setMode(targetMode);
-
-    const media = await ensureCamera();
     const list = side === 'left' ? leftPhotosRef.current : rightPhotosRef.current;
     const firstEmpty = list.findIndex((item) => !item);
     const startIdx = firstEmpty === -1 ? 0 : firstEmpty;
 
+    setMode(side === 'left' ? 'capturing-left' : 'capturing-right');
+    setActiveSlot({side, index: startIdx});
+
+    const media = await ensureCamera();
+    if (token !== captureTokenRef.current) return;
+
     if (media) {
       advanceTimerRef.current = window.setTimeout(() => {
-        runPoseCountdown(side, startIdx, false);
-      }, 320);
+        if (token !== captureTokenRef.current) return;
+        runPoseCountdown(side, startIdx, false, token);
+      }, 300);
     } else {
-      setActivePoseIndex(startIdx);
+      setActiveSlot({side, index: startIdx});
       setCountdown(null);
     }
   };
 
   const handleRetakeSlot = async (side: 'left' | 'right', index: number) => {
     clearTimers();
+    captureTokenRef.current += 1;
+    const token = captureTokenRef.current;
+
+    setCountdown(null);
+    setFlashSlot(null);
+
     if (side === 'left') {
       const next = [...leftPhotosRef.current];
       next[index] = null;
@@ -520,13 +575,18 @@ export default function App() {
       setMode('capturing-right');
     }
 
+    setActiveSlot({side, index});
+
     const media = await ensureCamera();
+    if (token !== captureTokenRef.current) return;
+
     if (media) {
       advanceTimerRef.current = window.setTimeout(() => {
-        runPoseCountdown(side, index, true);
-      }, 280);
+        if (token !== captureTokenRef.current) return;
+        runPoseCountdown(side, index, true, token);
+      }, 240);
     } else {
-      setActivePoseIndex(index);
+      setActiveSlot({side, index});
       setCountdown(null);
     }
   };
@@ -536,6 +596,10 @@ export default function App() {
     index: number,
     frameDataUrl: string,
   ) => {
+    clearTimers();
+    captureTokenRef.current += 1;
+    const token = captureTokenRef.current;
+
     sfxEngine.playShutter();
     setFlashSlot({side, index});
     window.setTimeout(() => setFlashSlot(null), 380);
@@ -548,9 +612,9 @@ export default function App() {
 
       const nextEmpty = next.findIndex((item) => !item);
       if (nextEmpty === -1) {
-        void finishHalfCapture('left', next);
+        void finishHalfCapture('left', next, token);
       } else {
-        setActivePoseIndex(nextEmpty);
+        setActiveSlot({side: 'left', index: nextEmpty});
       }
     } else {
       const next = [...rightPhotosRef.current];
@@ -560,9 +624,9 @@ export default function App() {
 
       const nextEmpty = next.findIndex((item) => !item);
       if (nextEmpty === -1) {
-        void finishHalfCapture('right', next);
+        void finishHalfCapture('right', next, token);
       } else {
-        setActivePoseIndex(nextEmpty);
+        setActiveSlot({side: 'right', index: nextEmpty});
       }
     }
   };
@@ -573,6 +637,7 @@ export default function App() {
     file: File,
   ) => {
     clearTimers();
+    captureTokenRef.current += 1;
     setCountdown(null);
     try {
       const processed = await processUploadedFileRaw(file);
@@ -584,6 +649,7 @@ export default function App() {
 
   const handleUseDemoSlot = (side: 'left' | 'right', index: number) => {
     clearTimers();
+    captureTokenRef.current += 1;
     setCountdown(null);
     const demo = createDemoPoseFrame(side, index);
     if (demo) {
@@ -593,9 +659,12 @@ export default function App() {
 
   const handleRetakeAllLeft = () => {
     clearTimers();
+    captureTokenRef.current += 1;
     stopCamera();
     setLeftPhotos([...EMPTY_HALVES]);
     leftPhotosRef.current = [...EMPTY_HALVES];
+    setActiveSlot(null);
+    setCountdown(null);
     setShareUrl('');
     setSessionId(null);
     setMode('landing');
@@ -603,6 +672,7 @@ export default function App() {
 
   const handleResetToStart = () => {
     clearTimers();
+    captureTokenRef.current += 1;
     stopCamera();
     setShow3DView(false);
     setLeftPhotos([...EMPTY_HALVES]);
@@ -611,7 +681,7 @@ export default function App() {
     rightPhotosRef.current = [...EMPTY_HALVES];
     setShareUrl('');
     setSessionId(null);
-    setActivePoseIndex(null);
+    setActiveSlot(null);
     setCountdown(null);
     setSessionError(null);
     if (window.location.search || window.location.hash) {
@@ -669,12 +739,12 @@ export default function App() {
   const displayedLyricIndex = useMemo(() => {
     if (
       (mode === 'capturing-left' || mode === 'capturing-right') &&
-      activePoseIndex !== null
+      activeSlot !== null
     ) {
-      return activePoseIndex;
+      return activeSlot.index;
     }
     return previewPoseIndex;
-  }, [mode, activePoseIndex, previewPoseIndex]);
+  }, [mode, activeSlot, previewPoseIndex]);
 
   const activeLyric = POSE_LYRICS[displayedLyricIndex];
   const activeCue = POSE_CUES[displayedLyricIndex];
@@ -684,12 +754,12 @@ export default function App() {
     if (mode === 'share-ready') return ['YOUR HALF', 'IS READY'];
     if (mode === 'partner-waiting') return ['YOUR HALF', 'IS WAITING'];
     if (mode === 'capturing-left' || mode === 'capturing-right') {
-      return [`POSE 0${(activePoseIndex ?? 0) + 1}`, 'OF 04'];
+      return [`POSE 0${(activeSlot?.index ?? 0) + 1}`, 'OF 04'];
     }
     if (mode === 'printing') return ['PRINTING', 'TOGETHER'];
     if (mode === 'final') return ['BOTH HALVES', 'COMPLETE'];
     return ['4 POSES', '1 SONG', '2 CITIES'];
-  }, [loadingSession, mode, activePoseIndex]);
+  }, [loadingSession, mode, activeSlot]);
 
   const leftDescription = useMemo(() => {
     if (sessionError) return sessionError;
@@ -722,11 +792,12 @@ export default function App() {
   }, [sessionError, loadingSession, mode, cameraError, activeCue]);
 
   const activeCaptureSide: 'left' | 'right' | null =
-    mode === 'capturing-left'
+    activeSlot?.side ??
+    (mode === 'capturing-left'
       ? 'left'
       : mode === 'capturing-right'
         ? 'right'
-        : null;
+        : null);
 
   const renderAudioControlBar = (compact = false) => (
     <div className="w-full border border-[#111111]/18 bg-[#FAF8F5] p-3">
@@ -868,8 +939,8 @@ export default function App() {
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file && activeCaptureSide && activePoseIndex !== null) {
-            void handleUploadSlot(activeCaptureSide, activePoseIndex, file);
+          if (file && activeSlot) {
+            void handleUploadSlot(activeSlot.side, activeSlot.index, file);
           }
           e.target.value = '';
         }}
@@ -1068,8 +1139,10 @@ export default function App() {
                     type="button"
                     whileTap={{scale: 0.95}}
                     onClick={() => {
-                      if (activeCaptureSide && activePoseIndex !== null) {
-                        handleUseDemoSlot(activeCaptureSide, activePoseIndex);
+                      const targetSide = activeSlot?.side ?? activeCaptureSide;
+                      const targetIdx = activeSlot?.index ?? 0;
+                      if (targetSide) {
+                        handleUseDemoSlot(targetSide, targetIdx);
                       }
                     }}
                     className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111] bg-[#FAF8F5] px-3 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
@@ -1232,7 +1305,7 @@ export default function App() {
             filterId={filterId}
             showGuide={showGuide}
             onToggleGuide={() => setShowGuide((g) => !g)}
-            activePoseIndex={activePoseIndex}
+            activeSlot={activeSlot}
             countdown={countdown}
             flashSlot={flashSlot}
             stream={stream}

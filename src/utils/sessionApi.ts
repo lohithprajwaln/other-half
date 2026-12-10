@@ -313,9 +313,10 @@ export async function completeBoothSession(
   leftPhotos: string[],
   filterId: FilterId,
 ): Promise<BoothSession> {
-  const compressedRight = await Promise.all(
-    rightPhotos.map((src) => compressPhotoForShare(src, 480, 0.65)),
-  );
+  const [compressedRight, compressedLeft] = await Promise.all([
+    Promise.all(rightPhotos.map((src) => compressPhotoForShare(src, 480, 0.65))),
+    Promise.all(leftPhotos.map((src) => compressPhotoForShare(src, 480, 0.65))),
+  ]);
 
   if (hasSupabaseConfig()) {
     await completeSupabaseSession(id, compressedRight, filterId);
@@ -325,7 +326,11 @@ export async function completeBoothSession(
     const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/complete`, {
       method: 'PUT',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({rightPhotos: compressedRight, filterId}),
+      body: JSON.stringify({
+        leftPhotos: compressedLeft,
+        rightPhotos: compressedRight,
+        filterId,
+      }),
     });
     if (res.ok) {
       const data = (await res.json()) as {session: BoothSession};
@@ -339,7 +344,7 @@ export async function completeBoothSession(
   const now = new Date().toISOString();
   const local: BoothSession = {
     id,
-    leftPhotos,
+    leftPhotos: compressedLeft,
     rightPhotos: compressedRight,
     filterId,
     createdAt: now,

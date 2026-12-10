@@ -18,7 +18,7 @@ interface PhotoStripProps {
   filterId: FilterId;
   showGuide: boolean;
   onToggleGuide: () => void;
-  activePoseIndex: number | null;
+  activeSlot: {side: 'left' | 'right'; index: number} | null;
   countdown: number | null;
   flashSlot: {side: 'left' | 'right'; index: number} | null;
   stream: MediaStream | null;
@@ -48,7 +48,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   filterId,
   showGuide,
   onToggleGuide,
-  activePoseIndex,
+  activeSlot,
   countdown,
   flashSlot,
   stream,
@@ -83,7 +83,9 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   );
 
   const isCapturing =
-    mode === 'capturing-left' || mode === 'capturing-right';
+    mode === 'capturing-left' ||
+    mode === 'capturing-right' ||
+    activeSlot !== null;
   const isPrinting = mode === 'printing';
 
   // Keep strip flat & steady during camera capture or printing
@@ -126,25 +128,44 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     return () => window.removeEventListener('deviceorientation', onOrientation);
   }, [isCapturing, isPrinting, prefersReduced, rawX, rawY]);
 
+  // Synchronously attach MediaStream to the mounted active slot <video> via ref callback
+  const attachVideoRef = (el: HTMLVideoElement | null) => {
+    videoRef.current = el;
+    if (!el) return;
+    if (stream) {
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
+      }
+      void el.play().catch(() => {
+        // Autoplay policy handled via muted playsInline
+      });
+    } else {
+      el.srcObject = null;
+    }
+  };
+
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
     if (stream) {
-      videoEl.srcObject = stream;
+      if (videoEl.srcObject !== stream) {
+        videoEl.srcObject = stream;
+      }
       void videoEl.play().catch(() => {
         // Autoplay policy handled via muted playsInline
       });
     } else {
       videoEl.srcObject = null;
     }
-  }, [stream, activePoseIndex, mode]);
+  }, [stream, activeSlot, mode]);
 
   const activeSide: 'left' | 'right' | null =
-    mode === 'capturing-left'
+    activeSlot?.side ??
+    (mode === 'capturing-left'
       ? 'left'
       : mode === 'capturing-right'
         ? 'right'
-        : null;
+        : null);
 
   const activeCssFilter = getFilterPreset(filterId).cssFilter;
 
@@ -160,10 +181,12 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
     updateTiltFromClientXY(e.clientX, e.clientY);
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
     if (e.touches[0]) {
       updateTiltFromClientXY(e.touches[0].clientX, e.touches[0].clientY);
     }
@@ -194,16 +217,16 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   const renderSlot = (side: 'left' | 'right', rowIndex: number) => {
     const photo = side === 'left' ? leftPhotos[rowIndex] : rightPhotos[rowIndex];
     const isActiveCapture =
-      activeSide === side && activePoseIndex === rowIndex;
+      activeSlot?.side === side && activeSlot?.index === rowIndex;
     const isFlashing =
       flashSlot?.side === side && flashSlot?.index === rowIndex;
 
     const canRetake =
       Boolean(photo) &&
-      ((side === 'left' &&
-        (mode === 'capturing-left' || mode === 'share-ready')) ||
-        (side === 'right' &&
-          (mode === 'capturing-right' || mode === 'final')));
+      !isActiveCapture &&
+      !isPrinting &&
+      mode !== 'partner-waiting' &&
+      !(mode === 'capturing-right' && side === 'left');
 
     const isDarkWaiting =
       side === 'right' &&
@@ -221,6 +244,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     return (
       <div
         key={`${side}-${rowIndex}`}
+        data-slot-box={`${side}-${rowIndex}`}
         className={`relative aspect-[10/9] w-full overflow-hidden transition-colors duration-200 ${seamBorderClass} ${
           isActiveCapture
             ? 'border-[#111111] ring-2 ring-inset ring-[#111111]'
@@ -231,36 +255,47 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
           <>
             {stream && !cameraError ? (
               <video
-                ref={videoRef}
+                ref={attachVideoRef}
+                data-slot={`${side}-${rowIndex}`}
                 playsInline
                 muted
                 autoPlay
                 style={{filter: activeCssFilter}}
-                className="h-full w-full -scale-x-100 object-cover"
+                className="relative z-0 h-full w-full -scale-x-100 object-cover"
               />
             ) : (
-              <div className="flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
+              <div className="relative z-10 flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
                 <Camera className="mb-1 h-5 w-5 text-white/80" />
                 <span className="text-xs font-medium leading-tight text-white/85">
                   {cameraError ? 'Camera off' : 'Starting...'}
                 </span>
-                <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+                <div className="relative z-30 mt-2 flex flex-wrap items-center justify-center gap-1.5">
                   <motion.button
                     type="button"
                     whileTap={{scale: 0.94}}
-                    onClick={() => triggerUploadForSlot(side, rowIndex)}
-                    className="inline-flex min-h-[36px] items-center gap-1 bg-white px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD]"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      triggerUploadForSlot(side, rowIndex);
+                    }}
+                    className="inline-flex min-h-[44px] items-center gap-1 bg-white px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD] cursor-pointer touch-manipulation"
                   >
-                    <Upload className="h-3 w-3" />
+                    <Upload className="h-3.5 w-3.5" />
                     <span>Upload</span>
                   </motion.button>
                   <motion.button
                     type="button"
                     whileTap={{scale: 0.94}}
-                    onClick={() => onUseDemoSlot(side, rowIndex)}
-                    className="inline-flex min-h-[36px] items-center gap-1 border border-white/50 bg-white/15 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onTouchStart={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onUseDemoSlot(side, rowIndex);
+                    }}
+                    className="inline-flex min-h-[44px] items-center gap-1 border border-white/50 bg-white/15 px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25 cursor-pointer touch-manipulation"
                   >
-                    <Sparkles className="h-3 w-3" />
+                    <Sparkles className="h-3.5 w-3.5" />
                     <span>Demo</span>
                   </motion.button>
                 </div>
@@ -269,18 +304,20 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
 
             {/* Automatic SVG Pose Guide Silhouette Overlay */}
             {showGuide && (
-              <PoseGuideOverlay poseIndex={rowIndex} side={side} />
+              <div className="pointer-events-none absolute inset-0 z-10">
+                <PoseGuideOverlay poseIndex={rowIndex} side={side} />
+              </div>
             )}
 
             {/* Elastic Kinetic Countdown Digits (3, 2, 1) */}
             <AnimatePresence mode="wait">
               {countdown !== null && (
                 <motion.div
-                  key={`cd-${rowIndex}-${countdown}`}
+                  key={`cd-${side}-${rowIndex}-${countdown}`}
                   initial={{opacity: 0}}
                   animate={{opacity: 1}}
                   exit={{opacity: 0}}
-                  className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/22"
+                  className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/22"
                 >
                   <motion.span
                     initial={{scale: 1.9, rotate: -10, opacity: 0}}
@@ -300,12 +337,17 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
               <motion.button
                 type="button"
                 whileTap={{scale: 0.94}}
-                onClick={() => triggerUploadForSlot(side, rowIndex)}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerUploadForSlot(side, rowIndex);
+                }}
                 title="Upload a photo instead"
-                aria-label={`Upload photo for pose ${rowIndex + 1}`}
-                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[34px] items-center gap-1 bg-[#111111]/85 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#111111]"
+                aria-label={`Upload photo for ${side} pose ${rowIndex + 1}`}
+                className="pointer-events-auto absolute bottom-1 right-1 z-30 inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 bg-[#111111]/88 px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#111111] cursor-pointer touch-manipulation"
               >
-                <Upload className="h-3 w-3" />
+                <Upload className="h-3.5 w-3.5" />
                 <span>File</span>
               </motion.button>
             )}
@@ -317,23 +359,30 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
               alt={`${side === 'left' ? 'First person' : 'Partner'} pose ${rowIndex + 1}`}
               referrerPolicy="no-referrer"
               style={{filter: activeCssFilter}}
-              className="h-full w-full object-cover"
+              className="pointer-events-none relative z-0 h-full w-full object-cover select-none"
             />
             {canRetake && (
               <motion.button
                 type="button"
                 whileTap={{scale: 0.94}}
-                onClick={() => onRetakeSlot(side, rowIndex)}
-                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[36px] items-center gap-1 bg-[#111111]/88 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white transition-colors hover:bg-[#111111]"
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRetakeSlot(side, rowIndex);
+                }}
+                aria-label={`Retake ${side} pose ${rowIndex + 1}`}
+                data-retake-slot={`${side}-${rowIndex}`}
+                className="pointer-events-auto absolute bottom-1 right-1 z-30 inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 bg-[#111111]/90 px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-white shadow-sm transition-colors hover:bg-[#111111] cursor-pointer touch-manipulation"
               >
-                <RotateCcw className="h-3 w-3" />
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                 <span>Retake</span>
               </motion.button>
             )}
           </>
         ) : (
           <div
-            className={`flex h-full w-full flex-col items-center justify-center ${
+            className={`pointer-events-none flex h-full w-full flex-col items-center justify-center ${
               isDarkWaiting ? 'text-white/35' : 'text-[#111111]/35'
             }`}
           >
@@ -344,7 +393,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
         )}
 
         {isFlashing && (
-          <div className="animate-shutter-flash pointer-events-none absolute inset-0 bg-white" />
+          <div className="animate-shutter-flash pointer-events-none absolute inset-0 z-40 bg-white" />
         )}
       </div>
     );
@@ -370,7 +419,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
 
       {/* Guide Toggle during live capture */}
       {isCapturing && (
-        <div className="mb-2.5 flex items-center justify-between px-0.5">
+        <div className="relative z-20 mb-2.5 flex items-center justify-between px-0.5">
           <span className="font-mono text-sm font-medium uppercase tracking-wider text-[#5A5650] tabular-nums">
             {activeSide === 'left' ? 'LEFT HALF' : 'RIGHT HALF'}
           </span>
@@ -378,7 +427,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
             type="button"
             whileTap={{scale: 0.95}}
             onClick={onToggleGuide}
-            className={`inline-flex min-h-[44px] items-center gap-2 border px-3.5 py-1.5 font-mono text-sm font-semibold uppercase tracking-wider transition-colors ${
+            className={`inline-flex min-h-[44px] items-center gap-2 border px-3.5 py-1.5 font-mono text-sm font-semibold uppercase tracking-wider transition-colors cursor-pointer ${
               showGuide
                 ? 'border-[#111111] bg-[#111111] text-white'
                 : 'border-[#111111]/25 bg-[#FAF8F5] text-[#111111]'
@@ -448,7 +497,6 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
             rotateY: isCapturing || isPrinting ? 0 : rotateY,
             boxShadow: isCapturing || isPrinting ? undefined : boxShadow,
             transformOrigin: 'top center',
-            transformStyle: 'preserve-3d',
           }}
           className="bg-[#FAF8F5] border border-[#DFDAD1] p-3 sm:p-3.5 shadow-[0_16px_40px_rgba(17,17,17,0.1)] will-change-transform"
         >
