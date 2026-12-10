@@ -3,6 +3,7 @@ import {
   AnimatePresence,
   motion,
   useMotionValue,
+  useReducedMotion,
   useSpring,
   useTransform,
 } from 'motion/react';
@@ -56,20 +57,22 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   onUploadSlot,
   onUseDemoSlot,
 }) => {
+  const prefersReduced = useReducedMotion();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stripWrapRef = useRef<HTMLDivElement | null>(null);
+  const pointerActiveRef = useRef(false);
   const uploadTargetRef = useRef<{side: 'left' | 'right'; index: number} | null>(
     null,
   );
 
-  // Tactile 3D tilt physics
+  // Tactile 3D tilt physics (active on both mobile & desktop)
   const rawX = useMotionValue(0);
   const rawY = useMotionValue(0);
   const springConfig = {stiffness: 190, damping: 22, mass: 0.6};
   const smoothX = useSpring(rawX, springConfig);
   const smoothY = useSpring(rawY, springConfig);
-  const rotateY = useTransform(smoothX, [-1, 1], [-7.5, 7.5]);
+  const rotateY = useTransform(smoothX, [-1, 1], [-8, 8]);
   const rotateX = useTransform(smoothY, [-1, 1], [6.5, -6.5]);
   const shadowX = useTransform(smoothX, [-1, 1], [14, -14]);
   const shadowY = useTransform(smoothY, [-1, 1], [18, 8]);
@@ -91,19 +94,37 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     }
   }, [isCapturing, isPrinting, rawX, rawY]);
 
-  // Subtle ambient gyro tilt on mobile when supported without prompt
+  // Continuous gentle ambient 3D sway on mobile & desktop when not actively dragging or capturing
   useEffect(() => {
-    if (isCapturing || isPrinting) return;
+    if (isCapturing || isPrinting || prefersReduced) return;
+    let rafId = 0;
+    const start = performance.now();
+    const animate = (now: number) => {
+      if (!pointerActiveRef.current) {
+        const t = (now - start) * 0.0011;
+        rawX.set(Math.sin(t) * 0.34);
+        rawY.set(Math.cos(t * 0.85) * 0.28);
+      }
+      rafId = requestAnimationFrame(animate);
+    };
+    rafId = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(rafId);
+  }, [isCapturing, isPrinting, prefersReduced, rawX, rawY]);
+
+  // Device orientation enhancement when supported
+  useEffect(() => {
+    if (isCapturing || isPrinting || prefersReduced) return;
     const onOrientation = (e: DeviceOrientationEvent) => {
       if (e.gamma === null || e.beta === null) return;
+      pointerActiveRef.current = true;
       const nx = Math.max(-1, Math.min(1, e.gamma / 28));
       const ny = Math.max(-1, Math.min(1, (e.beta - 42) / 28));
-      rawX.set(nx * 0.7);
-      rawY.set(ny * 0.7);
+      rawX.set(nx * 0.75);
+      rawY.set(ny * 0.75);
     };
     window.addEventListener('deviceorientation', onOrientation, {passive: true});
     return () => window.removeEventListener('deviceorientation', onOrientation);
-  }, [isCapturing, isPrinting, rawX, rawY]);
+  }, [isCapturing, isPrinting, prefersReduced, rawX, rawY]);
 
   useEffect(() => {
     const videoEl = videoRef.current;
@@ -127,17 +148,29 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
 
   const activeCssFilter = getFilterPreset(filterId).cssFilter;
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const updateTiltFromClientXY = (clientX: number, clientY: number) => {
     if (isCapturing || isPrinting) return;
     const rect = stripWrapRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+    pointerActiveRef.current = true;
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = ((clientY - rect.top) / rect.height) * 2 - 1;
     rawX.set(Math.max(-1, Math.min(1, nx)));
     rawY.set(Math.max(-1, Math.min(1, ny)));
   };
 
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    updateTiltFromClientXY(e.clientX, e.clientY);
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches[0]) {
+      updateTiltFromClientXY(e.touches[0].clientX, e.touches[0].clientY);
+    }
+  };
+
   const handlePointerLeave = () => {
+    pointerActiveRef.current = false;
     rawX.set(0);
     rawY.set(0);
   };
@@ -181,14 +214,17 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
         mode === 'capturing-right');
 
     const slotNumber = `0${rowIndex + 1}`;
+    // Zero center-seam border so left & right photos attach flush edge-to-edge
+    const seamBorderClass =
+      side === 'left' ? 'border-y border-l border-r-0' : 'border-y border-r border-l-0';
 
     return (
       <div
         key={`${side}-${rowIndex}`}
-        className={`relative aspect-[10/9] w-full overflow-hidden border transition-colors duration-200 ${
+        className={`relative aspect-[10/9] w-full overflow-hidden transition-colors duration-200 ${seamBorderClass} ${
           isActiveCapture
-            ? 'border-[#111111] ring-2 ring-[#111111] ring-offset-1 ring-offset-white'
-            : 'border-[#111111]/15'
+            ? 'border-[#111111] ring-2 ring-inset ring-[#111111]'
+            : 'border-[#111111]/18'
         } ${isDarkWaiting ? 'bg-[#111111]' : 'bg-[#EAE6DF]'}`}
       >
         {isActiveCapture ? (
@@ -204,27 +240,29 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
               />
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
-                <Camera className="mb-1 h-4 w-4 text-white/75" />
-                <span className="text-[10px] font-medium leading-tight text-white/80">
-                  {cameraError ? 'Camera blocked' : 'Starting lens'}
+                <Camera className="mb-1 h-5 w-5 text-white/80" />
+                <span className="text-xs font-medium leading-tight text-white/85">
+                  {cameraError ? 'Camera off' : 'Starting...'}
                 </span>
-                <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1">
-                  <button
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+                  <motion.button
                     type="button"
+                    whileTap={{scale: 0.94}}
                     onClick={() => triggerUploadForSlot(side, rowIndex)}
-                    className="inline-flex min-h-[30px] items-center gap-1 bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD]"
+                    className="inline-flex min-h-[36px] items-center gap-1 bg-white px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD]"
                   >
-                    <Upload className="h-2.5 w-2.5" />
+                    <Upload className="h-3 w-3" />
                     <span>Upload</span>
-                  </button>
-                  <button
+                  </motion.button>
+                  <motion.button
                     type="button"
+                    whileTap={{scale: 0.94}}
                     onClick={() => onUseDemoSlot(side, rowIndex)}
-                    className="inline-flex min-h-[30px] items-center gap-1 border border-white/40 bg-white/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white hover:bg-white/20"
+                    className="inline-flex min-h-[36px] items-center gap-1 border border-white/50 bg-white/15 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25"
                   >
-                    <Sparkles className="h-2.5 w-2.5" />
+                    <Sparkles className="h-3 w-3" />
                     <span>Demo</span>
-                  </button>
+                  </motion.button>
                 </div>
               </div>
             )}
@@ -245,11 +283,11 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
                   className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/22"
                 >
                   <motion.span
-                    initial={{scale: 1.85, rotate: -10, opacity: 0}}
+                    initial={{scale: 1.9, rotate: -10, opacity: 0}}
                     animate={{scale: 1, rotate: 0, opacity: 1}}
-                    exit={{scale: 0.68, rotate: 6, opacity: 0}}
+                    exit={{scale: 0.65, rotate: 6, opacity: 0}}
                     transition={{type: 'spring', stiffness: 440, damping: 18}}
-                    className="font-display text-5xl sm:text-6xl font-bold leading-none text-white drop-shadow-[0_3px_12px_rgba(0,0,0,0.75)] tabular-nums"
+                    className="font-display text-[clamp(3.5rem,13vw,4.75rem)] font-bold leading-none text-white drop-shadow-[0_3px_14px_rgba(0,0,0,0.8)] tabular-nums"
                   >
                     {countdown}
                   </motion.span>
@@ -259,16 +297,17 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
 
             {/* Quick Upload Option when camera is live */}
             {stream && !cameraError && (
-              <button
+              <motion.button
                 type="button"
+                whileTap={{scale: 0.94}}
                 onClick={() => triggerUploadForSlot(side, rowIndex)}
                 title="Upload a photo instead"
                 aria-label={`Upload photo for pose ${rowIndex + 1}`}
-                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[28px] items-center gap-1 bg-[#111111]/75 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wider text-white hover:bg-[#111111]"
+                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[34px] items-center gap-1 bg-[#111111]/85 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#111111]"
               >
-                <Upload className="h-2.5 w-2.5" />
+                <Upload className="h-3 w-3" />
                 <span>File</span>
-              </button>
+              </motion.button>
             )}
           </>
         ) : photo ? (
@@ -285,7 +324,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
                 type="button"
                 whileTap={{scale: 0.94}}
                 onClick={() => onRetakeSlot(side, rowIndex)}
-                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[32px] items-center gap-1 bg-[#111111]/85 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-white transition-colors hover:bg-[#111111]"
+                className="absolute bottom-1.5 right-1.5 inline-flex min-h-[36px] items-center gap-1 bg-[#111111]/88 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-white transition-colors hover:bg-[#111111]"
               >
                 <RotateCcw className="h-3 w-3" />
                 <span>Retake</span>
@@ -295,10 +334,10 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
         ) : (
           <div
             className={`flex h-full w-full flex-col items-center justify-center ${
-              isDarkWaiting ? 'text-white/30' : 'text-[#111111]/30'
+              isDarkWaiting ? 'text-white/35' : 'text-[#111111]/35'
             }`}
           >
-            <span className="font-mono text-[11px] font-medium tracking-widest tabular-nums">
+            <span className="font-mono text-sm font-medium tracking-widest tabular-nums">
               {slotNumber}
             </span>
           </div>
@@ -315,9 +354,11 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     <div
       ref={stripWrapRef}
       onPointerMove={handlePointerMove}
+      onTouchMove={handleTouchMove}
       onPointerLeave={handlePointerLeave}
+      onTouchEnd={handlePointerLeave}
       style={{perspective: '1100px'}}
-      className="relative mx-auto w-full max-w-[344px] sm:max-w-[368px]"
+      className="relative mx-auto w-full max-w-[356px] sm:max-w-[380px]"
     >
       <input
         ref={fileInputRef}
@@ -327,28 +368,28 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
         onChange={handleFileChange}
       />
 
-      {/* Subtle Guide Toggle during live capture */}
+      {/* Guide Toggle during live capture */}
       {isCapturing && (
-        <div className="mb-2 flex items-center justify-between px-0.5">
-          <span className="font-mono text-[11px] uppercase tracking-wider text-[#5A5650] tabular-nums">
-            {activeSide === 'left' ? 'YOUR SIDE · LEFT' : 'YOUR SIDE · RIGHT'}
+        <div className="mb-2.5 flex items-center justify-between px-0.5">
+          <span className="font-mono text-sm font-medium uppercase tracking-wider text-[#5A5650] tabular-nums">
+            {activeSide === 'left' ? 'LEFT HALF' : 'RIGHT HALF'}
           </span>
           <motion.button
             type="button"
             whileTap={{scale: 0.95}}
             onClick={onToggleGuide}
-            className={`inline-flex min-h-[32px] items-center gap-1.5 border px-2.5 py-1 font-mono text-[11px] font-medium uppercase tracking-wider transition-colors ${
+            className={`inline-flex min-h-[44px] items-center gap-2 border px-3.5 py-1.5 font-mono text-sm font-semibold uppercase tracking-wider transition-colors ${
               showGuide
                 ? 'border-[#111111] bg-[#111111] text-white'
                 : 'border-[#111111]/25 bg-[#FAF8F5] text-[#111111]'
             }`}
           >
             {showGuide ? (
-              <Eye className="h-3 w-3" />
+              <Eye className="h-4 w-4" />
             ) : (
-              <EyeOff className="h-3 w-3" />
+              <EyeOff className="h-4 w-4" />
             )}
-            <span>GUIDE: {showGuide ? 'ON' : 'OFF'}</span>
+            <span>GUIDE {showGuide ? 'ON' : 'OFF'}</span>
           </motion.button>
         </div>
       )}
@@ -367,21 +408,20 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <span className="h-2 w-2 rounded-full border border-[#111111]/40 bg-[#9C978E]" />
-                <span className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-[#3A3732]">
+                <span className="font-mono text-xs font-medium uppercase tracking-[0.16em] text-[#3A3732]">
                   BOOTH DISPENSER · 04×02
                 </span>
               </div>
-              <span className="font-mono text-[10px] uppercase tracking-widest text-[#111111]">
+              <span className="font-mono text-xs font-semibold uppercase tracking-widest text-[#111111]">
                 PRINTING
               </span>
             </div>
-            {/* Recessed Chute Lip */}
             <div className="mt-2.5 h-3 w-full border border-[#111111]/40 bg-gradient-to-b from-[#0C0C0C] to-[#232220] shadow-[inset_0_3px_6px_rgba(0,0,0,0.8)]" />
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Strip Chute Mask + 3D-Tilting & Extruding Photo Strip */}
+      {/* Strip Chute Mask + 3D-Tilting & Extruding Photo Strip (ZERO horizontal gap!) */}
       <div
         className={isPrinting ? 'overflow-hidden pt-0' : ''}
         style={{perspective: '1100px'}}
@@ -412,7 +452,8 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
           }}
           className="bg-[#FAF8F5] border border-[#DFDAD1] p-3 sm:p-3.5 shadow-[0_16px_40px_rgba(17,17,17,0.1)] will-change-transform"
         >
-          <div className="grid grid-cols-2 gap-2">
+          {/* CRITICAL: gap-x-0 so left & right partner photos meet flush edge-to-edge */}
+          <div className="grid grid-cols-2 gap-x-0 gap-y-2">
             {[0, 1, 2, 3].map((rowIndex) => (
               <React.Fragment key={rowIndex}>
                 {renderSlot('left', rowIndex)}
@@ -423,11 +464,11 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
 
           {/* Editorial Strip Footing */}
           <div className="mt-3 flex flex-col items-center border-t border-[#111111]/10 pt-2.5 text-center">
-            <StarMark className="h-3.5 w-3.5 text-[#111111]" />
-            <span className="mt-0.5 font-display text-base font-bold tracking-tight text-[#111111] leading-none">
+            <StarMark className="h-4 w-4 text-[#111111]" />
+            <span className="mt-0.5 font-display text-lg font-bold tracking-tight text-[#111111] leading-none">
               other half
             </span>
-            <span className="mt-1 font-mono text-[10px] tracking-[0.16em] text-[#5A5650]">
+            <span className="mt-1 font-mono text-xs tracking-[0.14em] text-[#5A5650]">
               4 POSES · 1 SONG · 2 CITIES
             </span>
           </div>

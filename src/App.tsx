@@ -5,6 +5,8 @@ import {
   Check,
   Copy,
   Download,
+  Music,
+  Pause,
   Play,
   RotateCcw,
   Share2,
@@ -18,13 +20,19 @@ import {Booth3DStage} from './components/Booth3DStage';
 import {KineticHeadline, KineticLyric} from './components/KineticText';
 import {PhotoStrip, StarMark} from './components/PhotoStrip';
 import {
+  DEFAULT_UPLOADED_AUDIO_NAME,
+  DEFAULT_UPLOADED_AUDIO_URL,
   FILTER_PRESETS,
   POSE_CUES,
   POSE_LYRICS,
   type BoothMode,
   type FilterId,
 } from './types/booth';
-import {audioEngine} from './utils/musicBoxAudio';
+import {
+  clearUploadedAudioTrack,
+  loadUploadedAudioTrack,
+  saveUploadedAudioTrack,
+} from './utils/audioStorage';
 import {
   captureVideoFrameRaw,
   createDemoPoseFrame,
@@ -36,6 +44,7 @@ import {
   createBoothSession,
   fetchBoothSession,
 } from './utils/sessionApi';
+import {sfxEngine} from './utils/sfxAudio';
 
 const EMPTY_HALVES: (string | null)[] = [null, null, null, null];
 
@@ -61,7 +70,19 @@ export default function App() {
 
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [musicPlaying, setMusicPlaying] = useState(false);
+
+  // Real HTML5 <audio loop> state (preloaded with user's uploaded track, replaceable via UPLOAD AUDIO)
+  const [audioUrl, setAudioUrl] = useState<string | null>(
+    DEFAULT_UPLOADED_AUDIO_URL,
+  );
+  const [audioTrackName, setAudioTrackName] = useState<string>(
+    DEFAULT_UPLOADED_AUDIO_NAME,
+  );
+  const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(0.85);
+  const [needsPlayGesture, setNeedsPlayGesture] = useState(false);
+
   const [copied, setCopied] = useState(false);
   const [savingSession, setSavingSession] = useState(false);
   const [show3DView, setShow3DView] = useState(false);
@@ -69,6 +90,11 @@ export default function App() {
   const [loadingSession, setLoadingSession] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [exportingPng, setExportingPng] = useState(false);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const userPausedRef = useRef(false);
 
   const streamRef = useRef<MediaStream | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
@@ -81,6 +107,138 @@ export default function App() {
   leftPhotosRef.current = leftPhotos;
   rightPhotosRef.current = rightPhotos;
   filterIdRef.current = filterId;
+
+  // Restore user-uploaded custom audio from IndexedDB if present
+  useEffect(() => {
+    let active = true;
+    void loadUploadedAudioTrack().then((saved) => {
+      if (!active || !saved) return;
+      const objUrl = URL.createObjectURL(saved.blob);
+      objectUrlRef.current = objUrl;
+      setAudioUrl(objUrl);
+      setAudioTrackName(saved.name);
+    });
+    return () => {
+      active = false;
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+    };
+  }, []);
+
+  // Sync HTML5 <audio> volume, mute, and auto-play attempt
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.volume = volume;
+    audio.muted = isMuted;
+    sfxEngine.setMuted(isMuted);
+  }, [volume, isMuted]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !audioUrl) {
+      setIsAudioPlaying(false);
+      return;
+    }
+    if (userPausedRef.current) return;
+
+    const tryPlay = () => {
+      void audio
+        .play()
+        .then(() => {
+          setNeedsPlayGesture(false);
+        })
+        .catch(() => {
+          // Browser blocked autoplay before user gesture
+          setNeedsPlayGesture(true);
+        });
+    };
+    tryPlay();
+  }, [audioUrl]);
+
+  // Unlock HTML5 audio playback cleanly on first user interaction if blocked by browser autoplay
+  useEffect(() => {
+    if (!needsPlayGesture || !audioUrl || userPausedRef.current) return;
+    const unlock = () => {
+      const audio = audioRef.current;
+      if (!audio || userPausedRef.current) return;
+      void audio
+        .play()
+        .then(() => {
+          setNeedsPlayGesture(false);
+        })
+        .catch(() => {
+          // Keep gesture listener until Play succeeds
+        });
+    };
+    window.addEventListener('pointerdown', unlock, {once: true});
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, [needsPlayGesture, audioUrl]);
+
+  const handleUploadAudioFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+    }
+    const objUrl = URL.createObjectURL(file);
+    objectUrlRef.current = objUrl;
+    userPausedRef.current = false;
+    setAudioUrl(objUrl);
+    setAudioTrackName(file.name);
+    await saveUploadedAudioTrack(file);
+
+    const audio = audioRef.current;
+    if (audio) {
+      audio.src = objUrl;
+      audio.load();
+      void audio
+        .play()
+        .then(() => setNeedsPlayGesture(false))
+        .catch(() => setNeedsPlayGesture(true));
+    }
+  };
+
+  const handleTogglePlayPause = () => {
+    const audio = audioRef.current;
+    if (!audio || !audioUrl) {
+      audioInputRef.current?.click();
+      return;
+    }
+    if (audio.paused) {
+      userPausedRef.current = false;
+      void audio
+        .play()
+        .then(() => setNeedsPlayGesture(false))
+        .catch(() => setNeedsPlayGesture(true));
+    } else {
+      userPausedRef.current = true;
+      audio.pause();
+    }
+  };
+
+  const handleClearAudio = async () => {
+    const audio = audioRef.current;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+    userPausedRef.current = false;
+    setAudioUrl(null);
+    setAudioTrackName('');
+    setIsAudioPlaying(false);
+    await clearUploadedAudioTrack();
+  };
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -131,12 +289,11 @@ export default function App() {
       });
   }, []);
 
-  // Cleanup camera and audio on unmount
+  // Cleanup camera on unmount
   useEffect(() => {
     return () => {
       clearTimers();
       stopCamera();
-      audioEngine.stopMusic();
     };
   }, [clearTimers, stopCamera]);
 
@@ -152,7 +309,9 @@ export default function App() {
   const ensureCamera = useCallback(async (): Promise<MediaStream | null> => {
     if (streamRef.current) return streamRef.current;
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Camera unavailable in this browser. Upload or use demo poses.');
+      setCameraError(
+        'Camera unavailable in this browser. Upload or use demo poses.',
+      );
       return null;
     }
     try {
@@ -169,7 +328,9 @@ export default function App() {
       setCameraError(null);
       return mediaStream;
     } catch {
-      setCameraError('Camera permission unavailable. Upload a photo or try demo poses.');
+      setCameraError(
+        'Camera permission unavailable. Upload a photo or try demo poses.',
+      );
       return null;
     }
   }, []);
@@ -210,7 +371,7 @@ export default function App() {
         }
         setSavingSession(false);
         setMode('printing');
-        audioEngine.playPaperFeed();
+        sfxEngine.playPaperFeed();
         advanceTimerRef.current = window.setTimeout(() => {
           setMode('final');
         }, 2250);
@@ -224,14 +385,14 @@ export default function App() {
       clearTimers();
       setActivePoseIndex(index);
       setCountdown(3);
-      audioEngine.playCountdownTick(false);
+      sfxEngine.playCountdownTick(false);
 
       let remaining = 3;
       const step = () => {
         remaining -= 1;
         if (remaining > 0) {
           setCountdown(remaining);
-          audioEngine.playCountdownTick(remaining === 1);
+          sfxEngine.playCountdownTick(remaining === 1);
           countdownTimerRef.current = window.setTimeout(step, 900);
           return;
         }
@@ -244,7 +405,7 @@ export default function App() {
           return;
         }
 
-        audioEngine.playShutter();
+        sfxEngine.playShutter();
         setFlashSlot({side, index});
         window.setTimeout(() => setFlashSlot(null), 380);
 
@@ -308,10 +469,15 @@ export default function App() {
 
   const handleStartCapture = async (side: 'left' | 'right') => {
     setSessionError(null);
-    if (!musicPlaying) {
-      const started = audioEngine.startMusic();
-      setMusicPlaying(started);
+    // Start user's uploaded audio track if present and not explicitly paused
+    const audio = audioRef.current;
+    if (audio && audioUrl && audio.paused && !userPausedRef.current) {
+      void audio
+        .play()
+        .then(() => setNeedsPlayGesture(false))
+        .catch(() => {});
     }
+
     const targetMode: BoothMode =
       side === 'left' ? 'capturing-left' : 'capturing-right';
     setMode(targetMode);
@@ -363,7 +529,7 @@ export default function App() {
     index: number,
     frameDataUrl: string,
   ) => {
-    audioEngine.playShutter();
+    sfxEngine.playShutter();
     setFlashSlot({side, index});
     window.setTimeout(() => setFlashSlot(null), 380);
 
@@ -480,11 +646,6 @@ export default function App() {
     }
   };
 
-  const handleToggleMusic = () => {
-    const playing = audioEngine.toggleMusic();
-    setMusicPlaying(playing);
-  };
-
   const handleSavePng = async () => {
     setExportingPng(true);
     try {
@@ -556,8 +717,153 @@ export default function App() {
         ? 'right'
         : null;
 
+  const renderAudioControlBar = (compact = false) => (
+    <div className="w-full border border-[#111111]/18 bg-[#FAF8F5] p-3">
+      {audioUrl ? (
+        <div className="flex flex-col gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Music className="h-4 w-4 shrink-0 text-[#111111]" />
+              <span className="truncate text-sm font-semibold text-[#111111]">
+                {audioTrackName}
+              </span>
+            </div>
+            {audioTrackName !== DEFAULT_UPLOADED_AUDIO_NAME && (
+              <button
+                type="button"
+                onClick={() => void handleClearAudio()}
+                className="text-xs font-medium uppercase tracking-wider text-[#5A5650] underline hover:text-[#111111] shrink-0"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <motion.button
+              type="button"
+              whileTap={{scale: 0.95}}
+              onClick={handleTogglePlayPause}
+              className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 bg-[#111111] px-4 py-2 text-sm font-semibold uppercase tracking-wider text-white hover:bg-[#262626] whitespace-nowrap"
+            >
+              {isAudioPlaying ? (
+                <>
+                  <Pause className="h-4 w-4 fill-current" />
+                  <span>PAUSE</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-4 w-4 fill-current" />
+                  <span>PLAY</span>
+                </>
+              )}
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileTap={{scale: 0.95}}
+              onClick={() => setIsMuted((m) => !m)}
+              aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+              className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111]/25 bg-white px-3.5 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] hover:border-[#111111] whitespace-nowrap"
+            >
+              {isMuted ? (
+                <VolumeX className="h-4 w-4" />
+              ) : (
+                <Volume2 className="h-4 w-4" />
+              )}
+              <span>{isMuted ? 'MUTED' : 'MUTE'}</span>
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileTap={{scale: 0.95}}
+              onClick={() => audioInputRef.current?.click()}
+              className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111]/25 bg-white px-3.5 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] hover:border-[#111111] whitespace-nowrap"
+            >
+              <Upload className="h-4 w-4" />
+              <span>{compact ? 'CHANGE' : 'UPLOAD AUDIO'}</span>
+            </motion.button>
+          </div>
+
+          {!compact && (
+            <label className="flex items-center gap-3 pt-0.5 text-sm text-[#5A5650]">
+              <span className="font-mono text-xs uppercase tracking-wider">
+                VOL
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={isMuted ? 0 : volume}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setVolume(val);
+                  if (val > 0 && isMuted) setIsMuted(false);
+                }}
+                aria-label="Audio volume"
+                className="h-2 w-full cursor-pointer accent-[#111111]"
+              />
+            </label>
+          )}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <p className="text-sm font-medium text-[#423F3A]">
+            No soundtrack loaded yet. Upload your own audio track to play in the
+            booth.
+          </p>
+          <motion.button
+            type="button"
+            whileTap={{scale: 0.96}}
+            onClick={() => audioInputRef.current?.click()}
+            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 bg-[#111111] px-4 py-2 text-sm font-semibold uppercase tracking-wider text-white hover:bg-[#262626]"
+          >
+            <Upload className="h-4 w-4" />
+            <span>UPLOAD AUDIO</span>
+          </motion.button>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="relative min-h-[100dvh] bg-[#F3F0EC] text-[#111111] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      {/* Real HTML5 Audio Element Playing the User's Uploaded Track */}
+      <audio
+        ref={audioRef}
+        src={audioUrl ?? undefined}
+        loop
+        playsInline
+        onPlay={() => setIsAudioPlaying(true)}
+        onPause={() => setIsAudioPlaying(false)}
+        onEnded={() => setIsAudioPlaying(false)}
+      />
+
+      {/* User Audio Upload File Input */}
+      <input
+        ref={audioInputRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.m4a,.ogg,.mpeg"
+        className="hidden"
+        onChange={(e) => void handleUploadAudioFile(e)}
+      />
+
+      {/* Hidden Fallback Photo Upload Input */}
+      <input
+        ref={fallbackFileRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file && activeCaptureSide && activePoseIndex !== null) {
+            void handleUploadSlot(activeCaptureSide, activePoseIndex, file);
+          }
+          e.target.value = '';
+        }}
+      />
+
       {/* Subtle Paper Grain Texture Overlay */}
       <div
         aria-hidden="true"
@@ -574,78 +880,82 @@ export default function App() {
         />
       )}
 
-      {/* Hidden Fallback Upload Input */}
-      <input
-        ref={fallbackFileRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file && activeCaptureSide && activePoseIndex !== null) {
-            void handleUploadSlot(activeCaptureSide, activePoseIndex, file);
-          }
-          e.target.value = '';
-        }}
-      />
-
       {/* Mobile Compact Header */}
-      <header className="relative z-10 flex items-center justify-between border-b border-[#111111]/12 px-4 py-2.5 lg:hidden">
-        <div className="flex items-center gap-2">
-          <StarMark className="h-5 w-5 text-[#111111]" />
+      <header className="relative z-10 flex items-center justify-between gap-2 border-b border-[#111111]/12 px-4 py-3 lg:hidden">
+        <div className="flex items-center gap-2 shrink-0">
+          <motion.div
+            animate={{rotate: [0, 8, -8, 0]}}
+            transition={{repeat: Infinity, duration: 4.5, ease: 'easeInOut'}}
+          >
+            <StarMark className="h-5 w-5 text-[#111111]" />
+          </motion.div>
           <span className="font-display text-2xl font-bold tracking-tight lowercase leading-none">
             other half
           </span>
         </div>
 
-        <motion.button
-          type="button"
-          whileTap={{scale: 0.95}}
-          onClick={handleToggleMusic}
-          className="inline-flex min-h-[44px] items-center gap-2 border border-[#111111]/20 bg-[#FAF8F5] px-3.5 py-2 text-xs font-semibold uppercase tracking-wider text-[#111111] whitespace-nowrap shrink-0"
-          aria-label={musicPlaying ? 'Mute holiday music' : 'Play holiday music'}
-        >
-          {musicPlaying ? (
-            <>
-              <span className="flex h-3 items-end gap-[2px]" aria-hidden="true">
-                <span className="animate-eq-1 h-full w-[2px] bg-[#111111]" />
-                <span className="animate-eq-2 h-full w-[2px] bg-[#111111]" />
-                <span className="animate-eq-3 h-full w-[2px] bg-[#111111]" />
-              </span>
-              <Volume2 className="h-4 w-4" />
-              <span>SOUND ON</span>
-            </>
-          ) : (
-            <>
-              <VolumeX className="h-4 w-4" />
-              <span>SOUND OFF</span>
-            </>
-          )}
-        </motion.button>
+        <div className="flex items-center gap-1.5">
+          <motion.button
+            type="button"
+            whileTap={{scale: 0.94}}
+            onClick={handleTogglePlayPause}
+            className="inline-flex min-h-[44px] items-center gap-1.5 border border-[#111111] bg-[#111111] px-3 py-2 text-sm font-semibold uppercase tracking-wider text-white whitespace-nowrap shrink-0"
+          >
+            {audioUrl ? (
+              isAudioPlaying ? (
+                <>
+                  <Pause className="h-4 w-4 fill-current" />
+                  <span>PAUSE</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-4 w-4 fill-current" />
+                  <span>PLAY</span>
+                </>
+              )
+            ) : (
+              <>
+                <Upload className="h-4 w-4" />
+                <span>AUDIO</span>
+              </>
+            )}
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{scale: 0.94}}
+            onClick={() => audioInputRef.current?.click()}
+            aria-label="Upload audio file"
+            className="inline-flex min-h-[44px] items-center justify-center border border-[#111111]/25 bg-[#FAF8F5] px-3 py-2 text-sm font-semibold text-[#111111] shrink-0"
+          >
+            <Upload className="h-4 w-4" />
+          </motion.button>
+        </div>
       </header>
 
-      {/* Main Responsive Layout (Mobile: Lyric -> Strip -> Controls; Desktop: 3-Column Editorial Grid) */}
-      <main className="relative z-10 mx-auto grid max-w-[1400px] grid-cols-1 gap-5 px-4 py-4 sm:px-8 lg:min-h-[100dvh] lg:grid-cols-[minmax(300px,1fr)_auto_minmax(280px,1fr)] lg:items-center lg:gap-10 xl:gap-14 lg:py-8">
+      {/* Main Responsive Layout */}
+      <main className="relative z-10 mx-auto grid max-w-[1400px] grid-cols-1 gap-6 px-4 py-5 sm:px-8 lg:min-h-[100dvh] lg:grid-cols-[minmax(300px,1fr)_auto_minmax(300px,1fr)] lg:items-center lg:gap-10 xl:gap-14 lg:py-8">
         {/* MOBILE-ONLY TOP LYRIC BANNER */}
         <div className="order-1 text-center lg:hidden">
-          <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-[#5A5650] tabular-nums">
-            0{displayedLyricIndex + 1} / 04 · LAST CHRISTMAS
+          <p className="font-mono text-sm uppercase tracking-[0.14em] text-[#5A5650] tabular-nums">
+            POSE 0{displayedLyricIndex + 1} / 04
           </p>
           <KineticLyric
             text={`“${activeLyric}”`}
             poseKey={`mobile-${displayedLyricIndex}`}
-            beatActive={musicPlaying}
-            className="mt-1 text-2xl leading-[0.94] text-balance"
+            beatActive={isAudioPlaying}
+            className="mt-1 text-[clamp(1.85rem,6.8vw,2.5rem)] leading-[0.94] text-balance"
           />
         </div>
 
         {/* LEFT COLUMN (Desktop: Col 1; Mobile: Col/Row 3 ergonomic thumb zone) */}
-        <section className="order-3 lg:order-1 flex flex-col items-start lg:max-w-[376px]">
-          <div className="hidden lg:flex flex-col items-start mb-7">
+        <section className="order-3 lg:order-1 flex flex-col items-start lg:max-w-[390px]">
+          <div className="hidden lg:flex flex-col items-start mb-6">
             <motion.div
-              whileHover={{rotate: 22, scale: 1.06}}
-              transition={{type: 'spring', stiffness: 360, damping: 16}}
-              className="cursor-default"
+              animate={{rotate: [0, 8, -8, 0]}}
+              transition={{repeat: Infinity, duration: 5, ease: 'easeInOut'}}
+              whileHover={{rotate: 22, scale: 1.08}}
+              className="cursor-pointer"
             >
               <StarMark className="h-7 w-7 text-[#111111]" />
             </motion.div>
@@ -656,28 +966,28 @@ export default function App() {
 
           <KineticHeadline
             lines={headlineLines}
-            className="text-[clamp(2.4rem,4.5vw,4.15rem)]"
+            className="text-[clamp(2.65rem,9vw,4.35rem)]"
           />
 
-          <p className="mt-3.5 max-w-[36ch] text-[15px] leading-relaxed text-[#423F3A]">
+          <p className="mt-3.5 max-w-[38ch] text-[clamp(0.9375rem,3.6vw,1.0625rem)] leading-relaxed text-[#3D3A35]">
             {leftDescription}
           </p>
 
-          {/* Sleek Horizontal Photobooth Filter Selector Bar */}
+          {/* Horizontal Film Filter Selector Bar */}
           {mode !== 'printing' && (
             <div className="mt-5 w-full">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="font-mono text-[11px] uppercase tracking-[0.16em] text-[#5A5650]">
-                  FILM FILTER
+              <div className="mb-2 flex items-center justify-between">
+                <span className="font-mono text-sm font-medium uppercase tracking-[0.12em] text-[#5A5650]">
+                  FILTER
                 </span>
-                <span className="font-mono text-[11px] text-[#111111]">
+                <span className="font-mono text-sm font-semibold text-[#111111]">
                   {FILTER_PRESETS.find((f) => f.id === filterId)?.label}
                 </span>
               </div>
               <div
                 role="tablist"
                 aria-label="Photobooth film filters"
-                className="no-scrollbar flex w-full items-center gap-1.5 overflow-x-auto pb-1"
+                className="no-scrollbar flex w-full items-center gap-2 overflow-x-auto pb-1"
               >
                 {FILTER_PRESETS.map((preset) => {
                   const active = filterId === preset.id;
@@ -687,12 +997,12 @@ export default function App() {
                       type="button"
                       role="tab"
                       aria-selected={active}
-                      whileTap={{scale: 0.95}}
+                      whileTap={{scale: 0.94}}
                       onClick={() => setFilterId(preset.id)}
-                      className={`min-h-[42px] px-3 py-1.5 text-xs font-semibold uppercase tracking-wider transition-colors whitespace-nowrap shrink-0 border ${
+                      className={`min-h-[48px] px-3.5 py-2 text-sm font-semibold uppercase tracking-wider transition-colors whitespace-nowrap shrink-0 border ${
                         active
                           ? 'border-[#111111] bg-[#111111] text-white'
-                          : 'border-[#111111]/20 bg-[#FAF8F5] text-[#111111] hover:border-[#111111]'
+                          : 'border-[#111111]/25 bg-[#FAF8F5] text-[#111111] hover:border-[#111111]'
                       }`}
                     >
                       {preset.shortLabel}
@@ -704,17 +1014,17 @@ export default function App() {
           )}
 
           {/* Action Controls */}
-          <div className="mt-5 flex w-full flex-col gap-2.5 sm:max-w-[340px]">
+          <div className="mt-5 flex w-full flex-col gap-2.5 sm:max-w-[360px]">
             {mode === 'landing' && (
               <motion.button
                 type="button"
                 whileHover={{rotate: -0.6}}
                 whileTap={{scale: 0.96}}
                 onClick={() => void handleStartCapture('left')}
-                className="inline-flex min-h-[48px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
               >
                 <span>START</span>
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-5 w-5 fill-current" />
               </motion.button>
             )}
 
@@ -724,10 +1034,10 @@ export default function App() {
                 whileHover={{rotate: -0.6}}
                 whileTap={{scale: 0.96}}
                 onClick={() => void handleStartCapture('right')}
-                className="inline-flex min-h-[48px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
               >
                 <span>START</span>
-                <Play className="h-4 w-4 fill-current" />
+                <Play className="h-5 w-5 fill-current" />
               </motion.button>
             )}
 
@@ -736,34 +1046,34 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-2">
                   <motion.button
                     type="button"
-                    whileTap={{scale: 0.96}}
+                    whileTap={{scale: 0.95}}
                     onClick={() => fallbackFileRef.current?.click()}
-                    className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111] bg-[#FAF8F5] px-3 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                   >
-                    <Upload className="h-3.5 w-3.5" />
+                    <Upload className="h-4 w-4" />
                     <span>Upload Pose</span>
                   </motion.button>
                   <motion.button
                     type="button"
-                    whileTap={{scale: 0.96}}
+                    whileTap={{scale: 0.95}}
                     onClick={() => {
                       if (activeCaptureSide && activePoseIndex !== null) {
                         handleUseDemoSlot(activeCaptureSide, activePoseIndex);
                       }
                     }}
-                    className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111] bg-[#FAF8F5] px-3 py-2 text-xs font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                    className="inline-flex min-h-[48px] items-center justify-center gap-1.5 border border-[#111111] bg-[#FAF8F5] px-3 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                   >
-                    <Sparkles className="h-3.5 w-3.5" />
+                    <Sparkles className="h-4 w-4" />
                     <span>Demo Pose</span>
                   </motion.button>
                 </div>
                 <motion.button
                   type="button"
-                  whileTap={{scale: 0.96}}
+                  whileTap={{scale: 0.95}}
                   onClick={handleResetToStart}
-                  className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 border border-[#111111]/25 bg-transparent px-5 py-2 text-xs font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111]/25 bg-transparent px-5 py-2 text-sm font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-4 w-4" />
                   <span>Cancel Booth</span>
                 </motion.button>
               </div>
@@ -776,7 +1086,7 @@ export default function App() {
                   whileHover={{rotate: -0.5}}
                   whileTap={{scale: 0.96}}
                   onClick={() => void handleCopyOrShareLink()}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-lg font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
                 >
                   <AnimatePresence mode="wait">
                     {copied ? (
@@ -787,7 +1097,7 @@ export default function App() {
                         exit={{opacity: 0}}
                         className="inline-flex items-center gap-2"
                       >
-                        <Check className="h-4 w-4" />
+                        <Check className="h-5 w-5" />
                         <span>COPIED ✓</span>
                       </motion.span>
                     ) : (
@@ -798,7 +1108,7 @@ export default function App() {
                         exit={{opacity: 0}}
                         className="inline-flex items-center gap-2"
                       >
-                        <Share2 className="h-4 w-4" />
+                        <Share2 className="h-5 w-5" />
                         <span>SEND THE LINK</span>
                       </motion.span>
                     )}
@@ -809,7 +1119,7 @@ export default function App() {
                   type="button"
                   whileTap={{scale: 0.96}}
                   onClick={handleRetakeAllLeft}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-transparent px-6 py-3 font-display text-lg font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="h-4 w-4" />
                   <span>RETAKE</span>
@@ -819,13 +1129,13 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleCopyOrShareLink()}
-                    className="mt-1 flex w-full items-center justify-between gap-2 border border-[#111111]/20 bg-[#FAF8F5] px-3 py-2.5 text-left transition-colors hover:border-[#111111]"
+                    className="mt-1 flex min-h-[48px] w-full items-center justify-between gap-2 border border-[#111111]/25 bg-[#FAF8F5] px-3.5 py-2.5 text-left transition-colors hover:border-[#111111]"
                     title="Copy share link"
                   >
-                    <span className="truncate font-mono text-[11px] text-[#3B3833]">
+                    <span className="truncate font-mono text-sm text-[#2C2A27]">
                       {shareUrl}
                     </span>
-                    <Copy className="h-3.5 w-3.5 shrink-0 text-[#111111]" />
+                    <Copy className="h-4 w-4 shrink-0 text-[#111111]" />
                   </button>
                 )}
               </>
@@ -838,25 +1148,25 @@ export default function App() {
                   whileTap={{scale: 0.96}}
                   onClick={() => void handleSavePng()}
                   disabled={exportingPng}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-lg font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
                 >
-                  <Download className="h-4 w-4" />
+                  <Download className="h-5 w-5" />
                   <span>{exportingPng ? 'PREPARING...' : 'SAVE THIS STRIP'}</span>
                 </motion.button>
                 <motion.button
                   type="button"
                   whileTap={{scale: 0.96}}
                   onClick={() => setShow3DView(true)}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-lg font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                 >
-                  <Box className="h-4 w-4" />
+                  <Box className="h-5 w-5" />
                   <span>3D KEEPSAKE</span>
                 </motion.button>
                 <motion.button
                   type="button"
                   whileTap={{scale: 0.96}}
                   onClick={handleResetToStart}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-lg font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
                 >
                   <span>CLOSE</span>
                 </motion.button>
@@ -864,14 +1174,17 @@ export default function App() {
             )}
 
             {savingSession && (
-              <p className="font-mono text-xs text-[#5A5650]">
+              <p className="font-mono text-sm text-[#5A5650]">
                 Saving frames to booth link...
               </p>
             )}
+
+            {/* Mobile Audio Upload & Player Panel */}
+            <div className="mt-2 lg:hidden">{renderAudioControlBar(true)}</div>
           </div>
         </section>
 
-        {/* CENTER COLUMN: Interactive 3D-Tilting 4x2 Photobooth Strip */}
+        {/* CENTER COLUMN: Interactive 3D-Tilting Seamless 4x2 Photobooth Strip */}
         <section className="order-2 flex flex-col items-center justify-center">
           <PhotoStrip
             mode={mode}
@@ -893,41 +1206,13 @@ export default function App() {
           />
         </section>
 
-        {/* RIGHT COLUMN (Desktop): Synced Kinetic Lyrics + Final Strip Actions + Music Box Toggle */}
-        <section className="order-4 lg:order-3 hidden lg:flex flex-col items-start justify-between lg:h-full lg:max-h-[680px] lg:py-4 lg:max-w-[360px]">
-          <div className="flex w-full items-center justify-between border-b border-[#111111]/12 pb-3">
-            <span className="font-mono text-xs uppercase tracking-[0.14em] text-[#5A5650]">
-              SONG · LAST CHRISTMAS
-            </span>
-            <motion.button
-              type="button"
-              whileHover={{rotate: -0.8}}
-              whileTap={{scale: 0.95}}
-              onClick={handleToggleMusic}
-              className="inline-flex min-h-[40px] items-center gap-2 border border-[#111111]/20 bg-[#FAF8F5] px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-[#111111] transition-colors hover:border-[#111111] whitespace-nowrap shrink-0"
-            >
-              {musicPlaying ? (
-                <>
-                  <span className="flex h-3 items-end gap-[2px]" aria-hidden="true">
-                    <span className="animate-eq-1 h-full w-[2px] bg-[#111111]" />
-                    <span className="animate-eq-2 h-full w-[2px] bg-[#111111]" />
-                    <span className="animate-eq-3 h-full w-[2px] bg-[#111111]" />
-                  </span>
-                  <Volume2 className="h-3.5 w-3.5" />
-                  <span>SOUND ON</span>
-                </>
-              ) : (
-                <>
-                  <VolumeX className="h-3.5 w-3.5" />
-                  <span>SOUND OFF</span>
-                </>
-              )}
-            </motion.button>
-          </div>
+        {/* RIGHT COLUMN (Desktop): Real Uploaded Audio Player + Synced Kinetic Lyrics + Final Strip Actions */}
+        <section className="order-4 lg:order-3 hidden lg:flex flex-col items-start justify-between lg:h-full lg:max-h-[700px] lg:py-2 lg:max-w-[380px]">
+          <div className="w-full">{renderAudioControlBar(false)}</div>
 
           {mode === 'final' ? (
             <div className="flex w-full flex-col gap-3 my-auto">
-              <p className="font-mono text-xs uppercase tracking-[0.16em] text-[#5A5650]">
+              <p className="font-mono text-sm uppercase tracking-[0.14em] text-[#5A5650]">
                 PRINTED STRIP · READY TO KEEP
               </p>
               <motion.button
@@ -938,7 +1223,7 @@ export default function App() {
                 disabled={exportingPng}
                 className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
               >
-                <Download className="h-4 w-4" />
+                <Download className="h-5 w-5" />
                 <span>{exportingPng ? 'EXPORTING...' : 'SAVE THIS STRIP'}</span>
               </motion.button>
               <motion.button
@@ -947,7 +1232,7 @@ export default function App() {
                 onClick={() => setShow3DView(true)}
                 className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
               >
-                <Box className="h-4 w-4" />
+                <Box className="h-5 w-5" />
                 <span>3D KEEPSAKE VIEW</span>
               </motion.button>
               <motion.button
@@ -961,7 +1246,7 @@ export default function App() {
             </div>
           ) : (
             <div className="flex flex-col justify-center my-auto w-full">
-              <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-[0.16em] text-[#5A5650] tabular-nums">
+              <div className="flex items-center gap-2 font-mono text-sm uppercase tracking-[0.14em] text-[#5A5650] tabular-nums">
                 <span>POSE 0{displayedLyricIndex + 1}</span>
                 <span aria-hidden="true">/</span>
                 <span>04</span>
@@ -970,24 +1255,24 @@ export default function App() {
               <KineticLyric
                 text={activeLyric}
                 poseKey={`desktop-${displayedLyricIndex}`}
-                beatActive={musicPlaying}
-                className="mt-3 text-[clamp(2.3rem,3.6vw,3.45rem)] leading-[0.91] text-balance"
+                beatActive={isAudioPlaying}
+                className="mt-3 text-[clamp(2.35rem,3.6vw,3.45rem)] leading-[0.91] text-balance"
               />
 
-              <p className="mt-4 text-sm text-[#5A5650]">{activeCue}</p>
+              <p className="mt-4 text-base text-[#4D4A44]">{activeCue}</p>
 
               {mode !== 'capturing-left' && mode !== 'capturing-right' && (
-                <div className="mt-6 flex items-center gap-1.5">
+                <div className="mt-6 flex items-center gap-2">
                   {POSE_LYRICS.map((lyric, idx) => (
                     <motion.button
                       key={lyric}
                       type="button"
                       whileTap={{scale: 0.94}}
                       onClick={() => setPreviewPoseIndex(idx)}
-                      className={`min-h-[36px] px-3 py-1 font-mono text-xs tabular-nums transition-colors ${
+                      className={`min-h-[44px] px-3.5 py-1.5 font-mono text-sm font-semibold tabular-nums transition-colors ${
                         displayedLyricIndex === idx
                           ? 'bg-[#111111] text-white'
-                          : 'border border-[#111111]/20 bg-[#FAF8F5] text-[#111111] hover:border-[#111111]'
+                          : 'border border-[#111111]/25 bg-[#FAF8F5] text-[#111111] hover:border-[#111111]'
                       }`}
                     >
                       0{idx + 1}
@@ -998,8 +1283,10 @@ export default function App() {
             </div>
           )}
 
-          <div className="flex w-full items-center justify-between border-t border-[#111111]/12 pt-3 font-mono text-[11px] uppercase tracking-[0.14em] text-[#5A5650]">
-            <span>{FILTER_PRESETS.find((f) => f.id === filterId)?.label.toUpperCase()} · 4×2</span>
+          <div className="flex w-full items-center justify-between border-t border-[#111111]/12 pt-3 font-mono text-xs uppercase tracking-[0.14em] text-[#5A5650]">
+            <span>
+              {FILTER_PRESETS.find((f) => f.id === filterId)?.shortLabel} · 4×2
+            </span>
             <span>DEC 2026</span>
           </div>
         </section>

@@ -300,7 +300,7 @@ export async function renderCompositeStripCanvas(
   const padX = 36;
   const padTop = 36;
   const padBottom = 136;
-  const colGap = 16;
+  const colGap = 0; // Seamless edge-to-edge attachment down the center seam
   const rowGap = 18;
   const cellW = (baseW - padX * 2 - colGap) / 2;
   const cellH = Math.round(cellW * (CELL_HEIGHT / CELL_WIDTH));
@@ -346,7 +346,7 @@ export async function renderCompositeStripCanvas(
 
     const slots: Array<{img: HTMLImageElement | null; x: number}> = [
       {img: leftImgs[row], x: padX},
-      {img: rightImgs[row], x: padX + cellW + colGap},
+      {img: rightImgs[row], x: padX + cellW},
     ];
 
     for (const slot of slots) {
@@ -369,11 +369,12 @@ export async function renderCompositeStripCanvas(
         applyPixelFilter(cellCtx, cellW, cellH, filterId);
         ctx.drawImage(cellCanvas, slot.x, y, cellW, cellH);
       }
-
-      ctx.strokeStyle = 'rgba(17, 17, 17, 0.25)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(slot.x, y, cellW, cellH);
     }
+
+    // Crisp outer hairline frame around the combined pair (0px divider on center seam)
+    ctx.strokeStyle = 'rgba(17, 17, 17, 0.25)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(padX, y, cellW * 2, cellH);
   }
 
   const footerY = padTop + cellH * 4 + rowGap * 3;
