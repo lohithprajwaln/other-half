@@ -63,24 +63,45 @@ function isValidPhotoArray(arr: unknown): arr is string[] {
   );
 }
 
+const ALPHANUM =
+  'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+function generateShortId(length = 7): string {
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += ALPHANUM[crypto.randomInt(0, ALPHANUM.length)];
+  }
+  return out;
+}
+
 loadSessionsFromDisk();
 
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({limit: '4mb'}));
+  app.use(express.json({limit: '6mb'}));
 
   app.get('/api/health', (_req, res) => {
     res.json({ok: true});
   });
 
   app.post('/api/sessions', (req, res) => {
-    const body = req.body as {leftPhotos?: unknown; filterId?: unknown};
+    const body = req.body as {
+      id?: unknown;
+      leftPhotos?: unknown;
+      filterId?: unknown;
+    };
     if (!isValidPhotoArray(body?.leftPhotos)) {
       res.status(400).json({error: 'Expected 4 valid image data URLs.'});
       return;
     }
 
-    const id = crypto.randomBytes(5).toString('base64url');
+    const requestedId =
+      typeof body.id === 'string' && /^[A-Za-z0-9]{6,12}$/.test(body.id)
+        ? body.id
+        : null;
+    const id =
+      requestedId && !sessions.has(requestedId)
+        ? requestedId
+        : generateShortId(7);
     const now = new Date().toISOString();
     const session: BoothSession = {
       id,

@@ -42,7 +42,9 @@ import {
 import {
   completeBoothSession,
   createBoothSession,
+  extractSessionIdFromUrl,
   fetchBoothSession,
+  type SyncMode,
 } from './utils/sessionApi';
 import {sfxEngine} from './utils/sfxAudio';
 
@@ -84,6 +86,7 @@ export default function App() {
   const [needsPlayGesture, setNeedsPlayGesture] = useState(false);
 
   const [copied, setCopied] = useState(false);
+  const [syncMode, setSyncMode] = useState<SyncMode | null>(null);
   const [savingSession, setSavingSession] = useState(false);
   const [show3DView, setShow3DView] = useState(false);
   const [previewPoseIndex, setPreviewPoseIndex] = useState(0);
@@ -259,20 +262,23 @@ export default function App() {
     }
   }, []);
 
-  // Load shared booth session from ?s=<id> on initial mount
+  // Load shared booth session from ?session=<id>, ?s=<id>, or #session=<id> on mount
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const sid = params.get('s');
+    const sid = extractSessionIdFromUrl();
     if (!sid) return;
 
     setLoadingSession(true);
     void fetchBoothSession(sid)
-      .then((session) => {
-        if (!session) {
-          setSessionError('This photobooth link could not be found or expired.');
+      .then((res) => {
+        if (!res) {
+          setSessionError(
+            'Could not find this photobooth session. Check that the link is complete or ask your friend to share again.',
+          );
           return;
         }
+        const {session, syncMode: fetchedSync} = res;
         setSessionId(session.id);
+        setSyncMode(fetchedSync);
         setLeftPhotos(session.leftPhotos);
         if (session.filterId) {
           setFilterId(session.filterId);
@@ -357,6 +363,7 @@ export default function App() {
         const result = await createBoothSession(completed, filterIdRef.current);
         setSessionId(result.session.id);
         setShareUrl(result.shareUrl);
+        setSyncMode(result.syncMode);
         setSavingSession(false);
         setMode('share-ready');
       } else {
@@ -613,6 +620,24 @@ export default function App() {
     setMode('landing');
   };
 
+  const handleCopyOnly = async () => {
+    if (!shareUrl) return;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2400);
+    } catch {
+      const input = document.createElement('input');
+      input.value = shareUrl;
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand('copy');
+      document.body.removeChild(input);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2400);
+    }
+  };
+
   const handleCopyOrShareLink = async () => {
     if (!shareUrl) return;
     if (navigator.share) {
@@ -629,21 +654,7 @@ export default function App() {
         // Fall back to clipboard
       }
     }
-
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2400);
-    } catch {
-      const input = document.createElement('input');
-      input.value = shareUrl;
-      document.body.appendChild(input);
-      input.select();
-      document.execCommand('copy');
-      document.body.removeChild(input);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2400);
-    }
+    await handleCopyOnly();
   };
 
   const handleSavePng = async () => {
@@ -1081,6 +1092,42 @@ export default function App() {
 
             {mode === 'share-ready' && (
               <>
+                {shareUrl && (
+                  <div className="flex w-full flex-col gap-1.5 border border-[#111111]/25 bg-[#FAF8F5] p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs uppercase tracking-wider text-[#5A5650]">
+                        SHORT LINK
+                      </span>
+                      <span className="font-mono text-xs text-[#111111]">
+                        {syncMode === 'local' ? 'LOCAL ONLY' : 'CROSS-DEVICE'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-sm font-medium text-[#111111] select-all">
+                        {shareUrl}
+                      </span>
+                      <motion.button
+                        type="button"
+                        whileTap={{scale: 0.94}}
+                        onClick={() => void handleCopyOnly()}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#111111] bg-white px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD] shrink-0"
+                      >
+                        {copied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            <span>COPIED ✓</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>COPY LINK</span>
+                          </>
+                        )}
+                      </motion.button>
+                    </div>
+                  </div>
+                )}
+
                 <motion.button
                   type="button"
                   whileHover={{rotate: -0.5}}
@@ -1109,7 +1156,7 @@ export default function App() {
                         className="inline-flex items-center gap-2"
                       >
                         <Share2 className="h-5 w-5" />
-                        <span>SEND THE LINK</span>
+                        <span>SEND LINK</span>
                       </motion.span>
                     )}
                   </AnimatePresence>
@@ -1125,19 +1172,11 @@ export default function App() {
                   <span>RETAKE</span>
                 </motion.button>
 
-                {shareUrl && (
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyOrShareLink()}
-                    className="mt-1 flex min-h-[48px] w-full items-center justify-between gap-2 border border-[#111111]/25 bg-[#FAF8F5] px-3.5 py-2.5 text-left transition-colors hover:border-[#111111]"
-                    title="Copy share link"
-                  >
-                    <span className="truncate font-mono text-sm text-[#2C2A27]">
-                      {shareUrl}
-                    </span>
-                    <Copy className="h-4 w-4 shrink-0 text-[#111111]" />
-                  </button>
-                )}
+                <p className="text-sm text-[#5A5650]">
+                  {syncMode === 'local'
+                    ? 'Remote sync is unavailable right now — link works in this browser. Configure Supabase or run the app server for cross-device sharing.'
+                    : 'Synced across devices — send this short link to any phone or browser.'}
+                </p>
               </>
             )}
 

@@ -113,6 +113,36 @@ function drawCover(
 }
 
 /**
+ * Resizes and compresses a photo data URL to maxWidth (default 480px) at JPEG 0.65
+ * so cross-device share payloads stay lightweight and fast.
+ */
+export async function compressPhotoForShare(
+  dataUrl: string,
+  maxWidth = 480,
+  quality = 0.65,
+): Promise<string> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
+  try {
+    const img = await loadImage(dataUrl);
+    const srcW = img.naturalWidth || img.width || CELL_WIDTH;
+    const srcH = img.naturalHeight || img.height || CELL_HEIGHT;
+    const targetW = Math.min(maxWidth, srcW);
+    const targetH = Math.max(1, Math.round((targetW / srcW) * srcH));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return dataUrl;
+
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch {
+    return dataUrl;
+  }
+}
+
+/**
  * Captures raw color frame from live webcam so users can freely switch filters
  * before or after snapping while keeping preview & PNG export 100% consistent.
  */
