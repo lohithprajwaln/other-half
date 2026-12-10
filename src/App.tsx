@@ -12,13 +12,18 @@ import {
   Share2,
   Sparkles,
   Upload,
+  Users,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import {Booth3DStage} from './components/Booth3DStage';
 import {KineticHeadline, KineticLyric} from './components/KineticText';
-import {PhotoStrip, StarMark} from './components/PhotoStrip';
+import {
+  PhotoStrip,
+  StarMark,
+  type SlotTargetSide,
+} from './components/PhotoStrip';
 import {
   DEFAULT_UPLOADED_AUDIO_NAME,
   DEFAULT_UPLOADED_AUDIO_URL,
@@ -34,10 +39,13 @@ import {
   saveUploadedAudioTrack,
 } from './utils/audioStorage';
 import {
+  captureTogetherFrameRaw,
   captureVideoFrameRaw,
   createDemoPoseFrame,
+  createDemoPoseTogether,
   downloadCompositeStripPng,
   processUploadedFileRaw,
+  processUploadedFileTogether,
 } from './utils/photoStrip';
 import {
   completeBoothSession,
@@ -64,14 +72,15 @@ export default function App() {
   const [showGuide, setShowGuide] = useState(true);
 
   const [activeSlot, setActiveSlot] = useState<{
-    side: 'left' | 'right';
+    side: SlotTargetSide;
     index: number;
   } | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [flashSlot, setFlashSlot] = useState<{
-    side: 'left' | 'right';
+    side: SlotTargetSide;
     index: number;
   } | null>(null);
+  const [isTogetherSession, setIsTogetherSession] = useState(false);
 
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -104,6 +113,7 @@ export default function App() {
   const userPausedRef = useRef(false);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const stripSectionRef = useRef<HTMLElement | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
   const advanceTimerRef = useRef<number | null>(null);
   const captureTokenRef = useRef(0);
@@ -348,8 +358,31 @@ export default function App() {
     }
   }, []);
 
+  const scrollToPhotoBooth = useCallback(
+    (targetSlot?: {side: SlotTargetSide; index: number}) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (targetSlot) {
+            const box = document.querySelector<HTMLElement>(
+              `[data-slot-box="${targetSlot.side}-${targetSlot.index}"]`,
+            );
+            if (box) {
+              box.scrollIntoView({behavior: 'smooth', block: 'center'});
+              return;
+            }
+          }
+          stripSectionRef.current?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        });
+      });
+    },
+    [],
+  );
+
   const findSlotVideo = (
-    side: 'left' | 'right',
+    side: SlotTargetSide,
     index: number,
   ): HTMLVideoElement | null => {
     const exact = document.querySelector<HTMLVideoElement>(
@@ -364,6 +397,23 @@ export default function App() {
       null
     );
   };
+
+  const finishTogetherCapture = useCallback(
+    (token: number) => {
+      if (token !== captureTokenRef.current) return;
+      clearTimers();
+      setActiveSlot(null);
+      setCountdown(null);
+      stopCamera();
+      setMode('printing');
+      sfxEngine.playPaperFeed();
+      advanceTimerRef.current = window.setTimeout(() => {
+        if (token !== captureTokenRef.current) return;
+        setMode('final');
+      }, 2250);
+    },
+    [clearTimers, stopCamera],
+  );
 
   const finishHalfCapture = useCallback(
     async (
@@ -427,7 +477,7 @@ export default function App() {
 
   const runPoseCountdown = useCallback(
     (
-      side: 'left' | 'right',
+      side: SlotTargetSide,
       index: number,
       singleShotOnly: boolean,
       token: number,
@@ -453,7 +503,59 @@ export default function App() {
           return;
         }
 
-        const captured = video ? captureVideoFrameRaw(video, true) : null;
+        if (!video) {
+          setCountdown(null);
+          return;
+        }
+
+        if (side === 'together') {
+          const pair = captureTogetherFrameRaw(video, true);
+          if (!pair) {
+            setCountdown(null);
+            return;
+          }
+
+          sfxEngine.playShutter();
+          setFlashSlot({side: 'together', index});
+          window.setTimeout(() => setFlashSlot(null), 380);
+
+          const nextLeft = [...leftPhotosRef.current];
+          const nextRight = [...rightPhotosRef.current];
+          nextLeft[index] = pair.left;
+          nextRight[index] = pair.right;
+          leftPhotosRef.current = nextLeft;
+          rightPhotosRef.current = nextRight;
+          setLeftPhotos(nextLeft);
+          setRightPhotos(nextRight);
+
+          advanceTimerRef.current = window.setTimeout(() => {
+            if (token !== captureTokenRef.current) return;
+            const isRowFilled = (i: number) =>
+              Boolean(nextLeft[i] && nextRight[i]);
+            if (singleShotOnly) {
+              const firstEmpty = [0, 1, 2, 3].find((i) => !isRowFilled(i));
+              if (firstEmpty === undefined) {
+                finishTogetherCapture(token);
+              } else {
+                runPoseCountdown('together', firstEmpty, false, token);
+              }
+            } else if (index < 3) {
+              const nextEmpty = [0, 1, 2, 3].find(
+                (i) => i > index && !isRowFilled(i),
+              );
+              if (nextEmpty !== undefined) {
+                runPoseCountdown('together', nextEmpty, false, token);
+              } else if ([0, 1, 2, 3].every(isRowFilled)) {
+                finishTogetherCapture(token);
+              }
+            } else if ([0, 1, 2, 3].every(isRowFilled)) {
+              finishTogetherCapture(token);
+            }
+          }, 520);
+          return;
+        }
+
+        const captured = captureVideoFrameRaw(video, true);
         if (!captured) {
           setCountdown(null);
           return;
@@ -515,8 +617,18 @@ export default function App() {
 
       countdownTimerRef.current = window.setTimeout(step, 900);
     },
-    [clearTimers, finishHalfCapture],
+    [clearTimers, finishHalfCapture, finishTogetherCapture],
   );
+
+  const startBoothAudioIfReady = () => {
+    const audio = audioRef.current;
+    if (audio && audioUrl && audio.paused && !userPausedRef.current) {
+      void audio
+        .play()
+        .then(() => setNeedsPlayGesture(false))
+        .catch(() => {});
+    }
+  };
 
   const handleStartCapture = async (side: 'left' | 'right') => {
     clearTimers();
@@ -525,14 +637,10 @@ export default function App() {
 
     setSessionError(null);
     setCountdown(null);
-    // Start user's uploaded audio track if present and not explicitly paused
-    const audio = audioRef.current;
-    if (audio && audioUrl && audio.paused && !userPausedRef.current) {
-      void audio
-        .play()
-        .then(() => setNeedsPlayGesture(false))
-        .catch(() => {});
+    if (side === 'left') {
+      setIsTogetherSession(false);
     }
+    startBoothAudioIfReady();
 
     const list = side === 'left' ? leftPhotosRef.current : rightPhotosRef.current;
     const firstEmpty = list.findIndex((item) => !item);
@@ -540,6 +648,7 @@ export default function App() {
 
     setMode(side === 'left' ? 'capturing-left' : 'capturing-right');
     setActiveSlot({side, index: startIdx});
+    scrollToPhotoBooth();
 
     const media = await ensureCamera();
     if (token !== captureTokenRef.current) return;
@@ -555,7 +664,41 @@ export default function App() {
     }
   };
 
-  const handleRetakeSlot = async (side: 'left' | 'right', index: number) => {
+  const handleStartTogether = async () => {
+    clearTimers();
+    captureTokenRef.current += 1;
+    const token = captureTokenRef.current;
+
+    setSessionError(null);
+    setCountdown(null);
+    setIsTogetherSession(true);
+    setShareUrl('');
+    setSessionId(null);
+    setLeftPhotos([...EMPTY_HALVES]);
+    setRightPhotos([...EMPTY_HALVES]);
+    leftPhotosRef.current = [...EMPTY_HALVES];
+    rightPhotosRef.current = [...EMPTY_HALVES];
+    startBoothAudioIfReady();
+
+    setMode('capturing-together');
+    setActiveSlot({side: 'together', index: 0});
+    scrollToPhotoBooth();
+
+    const media = await ensureCamera();
+    if (token !== captureTokenRef.current) return;
+
+    if (media) {
+      advanceTimerRef.current = window.setTimeout(() => {
+        if (token !== captureTokenRef.current) return;
+        runPoseCountdown('together', 0, false, token);
+      }, 300);
+    } else {
+      setActiveSlot({side: 'together', index: 0});
+      setCountdown(null);
+    }
+  };
+
+  const handleRetakeSlot = async (side: SlotTargetSide, index: number) => {
     clearTimers();
     captureTokenRef.current += 1;
     const token = captureTokenRef.current;
@@ -563,7 +706,18 @@ export default function App() {
     setCountdown(null);
     setFlashSlot(null);
 
-    if (side === 'left') {
+    if (side === 'together') {
+      const nextLeft = [...leftPhotosRef.current];
+      const nextRight = [...rightPhotosRef.current];
+      nextLeft[index] = null;
+      nextRight[index] = null;
+      leftPhotosRef.current = nextLeft;
+      rightPhotosRef.current = nextRight;
+      setLeftPhotos(nextLeft);
+      setRightPhotos(nextRight);
+      setIsTogetherSession(true);
+      setMode('capturing-together');
+    } else if (side === 'left') {
       const next = [...leftPhotosRef.current];
       next[index] = null;
       leftPhotosRef.current = next;
@@ -578,6 +732,7 @@ export default function App() {
     }
 
     setActiveSlot({side, index});
+    scrollToPhotoBooth({side, index});
 
     const media = await ensureCamera();
     if (token !== captureTokenRef.current) return;
@@ -590,6 +745,38 @@ export default function App() {
     } else {
       setActiveSlot({side, index});
       setCountdown(null);
+    }
+  };
+
+  const commitTogetherRow = (
+    index: number,
+    leftDataUrl: string,
+    rightDataUrl: string,
+  ) => {
+    clearTimers();
+    captureTokenRef.current += 1;
+    const token = captureTokenRef.current;
+
+    sfxEngine.playShutter();
+    setFlashSlot({side: 'together', index});
+    window.setTimeout(() => setFlashSlot(null), 380);
+
+    const nextLeft = [...leftPhotosRef.current];
+    const nextRight = [...rightPhotosRef.current];
+    nextLeft[index] = leftDataUrl;
+    nextRight[index] = rightDataUrl;
+    leftPhotosRef.current = nextLeft;
+    rightPhotosRef.current = nextRight;
+    setLeftPhotos(nextLeft);
+    setRightPhotos(nextRight);
+
+    const nextEmpty = [0, 1, 2, 3].find(
+      (i) => !nextLeft[i] || !nextRight[i],
+    );
+    if (nextEmpty === undefined) {
+      finishTogetherCapture(token);
+    } else {
+      setActiveSlot({side: 'together', index: nextEmpty});
     }
   };
 
@@ -634,7 +821,7 @@ export default function App() {
   };
 
   const handleUploadSlot = async (
-    side: 'left' | 'right',
+    side: SlotTargetSide,
     index: number,
     file: File,
   ) => {
@@ -642,17 +829,27 @@ export default function App() {
     captureTokenRef.current += 1;
     setCountdown(null);
     try {
-      const processed = await processUploadedFileRaw(file);
-      commitSlotFrame(side, index, processed);
+      if (side === 'together') {
+        const pair = await processUploadedFileTogether(file);
+        commitTogetherRow(index, pair.left, pair.right);
+      } else {
+        const processed = await processUploadedFileRaw(file);
+        commitSlotFrame(side, index, processed);
+      }
     } catch {
       setCameraError('Could not read that image. Please choose a valid photo.');
     }
   };
 
-  const handleUseDemoSlot = (side: 'left' | 'right', index: number) => {
+  const handleUseDemoSlot = (side: SlotTargetSide, index: number) => {
     clearTimers();
     captureTokenRef.current += 1;
     setCountdown(null);
+    if (side === 'together') {
+      const pair = createDemoPoseTogether(index);
+      commitTogetherRow(index, pair.left, pair.right);
+      return;
+    }
     const demo = createDemoPoseFrame(side, index);
     if (demo) {
       commitSlotFrame(side, index, demo);
@@ -669,6 +866,7 @@ export default function App() {
     setCountdown(null);
     setShareUrl('');
     setSessionId(null);
+    setIsTogetherSession(false);
     setMode('landing');
   };
 
@@ -686,6 +884,7 @@ export default function App() {
     setActiveSlot(null);
     setCountdown(null);
     setSessionError(null);
+    setIsTogetherSession(false);
     if (window.location.search || window.location.hash) {
       window.history.replaceState({}, '', window.location.pathname);
     }
@@ -732,7 +931,15 @@ export default function App() {
   const handleSavePng = async () => {
     setExportingPng(true);
     try {
-      await downloadCompositeStripPng(leftPhotos, rightPhotos, filterId);
+      const footerLabel = isTogetherSession
+        ? '4 POSES  ·  1 SONG  ·  TOGETHER'
+        : undefined;
+      await downloadCompositeStripPng(
+        leftPhotos,
+        rightPhotos,
+        filterId,
+        footerLabel,
+      );
     } finally {
       setExportingPng(false);
     }
@@ -740,7 +947,9 @@ export default function App() {
 
   const displayedLyricIndex = useMemo(() => {
     if (
-      (mode === 'capturing-left' || mode === 'capturing-right') &&
+      (mode === 'capturing-left' ||
+        mode === 'capturing-right' ||
+        mode === 'capturing-together') &&
       activeSlot !== null
     ) {
       return activeSlot.index;
@@ -755,7 +964,11 @@ export default function App() {
     if (loadingSession) return ['OPENING', 'YOUR BOOTH'];
     if (mode === 'share-ready') return ['YOUR HALF', 'IS READY'];
     if (mode === 'partner-waiting') return ['YOUR HALF', 'IS WAITING'];
-    if (mode === 'capturing-left' || mode === 'capturing-right') {
+    if (
+      mode === 'capturing-left' ||
+      mode === 'capturing-right' ||
+      mode === 'capturing-together'
+    ) {
       return [`POSE 0${(activeSlot?.index ?? 0) + 1}`, 'OF 04'];
     }
     if (mode === 'printing') return ['PRINTING', 'TOGETHER'];
@@ -774,6 +987,11 @@ export default function App() {
     if (mode === 'partner-waiting') {
       return 'Your friend already took their side of every photo. Each step shows your spot so you can line up from the start.';
     }
+    if (mode === 'capturing-together') {
+      return cameraError
+        ? cameraError
+        : `Stand side-by-side in one frame! ${activeCue}.`;
+    }
     if (mode === 'capturing-left') {
       return cameraError
         ? cameraError
@@ -790,16 +1008,18 @@ export default function App() {
     if (mode === 'final') {
       return 'Save your high-resolution strip or inspect the printed keepsake in 3D.';
     }
-    return 'Take your half of 4 cozy photos in the booth, then send the link. Your friend finishes each pose from their own room.';
+    return 'Snap your half and send the link across cities—or choose Together to take all 4 poses side-by-side on one phone.';
   }, [sessionError, loadingSession, mode, cameraError, activeCue]);
 
-  const activeCaptureSide: 'left' | 'right' | null =
+  const activeCaptureSide: SlotTargetSide | null =
     activeSlot?.side ??
-    (mode === 'capturing-left'
-      ? 'left'
-      : mode === 'capturing-right'
-        ? 'right'
-        : null);
+    (mode === 'capturing-together'
+      ? 'together'
+      : mode === 'capturing-left'
+        ? 'left'
+        : mode === 'capturing-right'
+          ? 'right'
+          : null);
 
   const renderAudioControlBar = (compact = false) => (
     <div className="w-full border border-[#111111]/18 bg-[#FAF8F5] p-3">
@@ -1100,16 +1320,29 @@ export default function App() {
           {/* Action Controls */}
           <div className="mt-5 flex w-full flex-col gap-2.5 sm:max-w-[360px]">
             {mode === 'landing' && (
-              <motion.button
-                type="button"
-                whileHover={{rotate: -0.6}}
-                whileTap={{scale: 0.96}}
-                onClick={() => void handleStartCapture('left')}
-                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
-              >
-                <span>START</span>
-                <Play className="h-5 w-5 fill-current" />
-              </motion.button>
+              <div className="flex w-full flex-col gap-2.5">
+                <motion.button
+                  type="button"
+                  whileHover={{rotate: -0.6}}
+                  whileTap={{scale: 0.96}}
+                  onClick={() => void handleStartCapture('left')}
+                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl sm:text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>START · 2 CITIES</span>
+                  <Play className="h-5 w-5 fill-current" />
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileHover={{rotate: 0.5}}
+                  whileTap={{scale: 0.96}}
+                  onClick={() => void handleStartTogether()}
+                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl sm:text-2xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Users className="h-5 w-5" />
+                  <span>TOGETHER · 1 PHONE</span>
+                </motion.button>
+              </div>
             )}
 
             {mode === 'partner-waiting' && (
@@ -1118,14 +1351,16 @@ export default function App() {
                 whileHover={{rotate: -0.6}}
                 whileTap={{scale: 0.96}}
                 onClick={() => void handleStartCapture('right')}
-                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-2xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>START</span>
                 <Play className="h-5 w-5 fill-current" />
               </motion.button>
             )}
 
-            {(mode === 'capturing-left' || mode === 'capturing-right') && (
+            {(mode === 'capturing-left' ||
+              mode === 'capturing-right' ||
+              mode === 'capturing-together') && (
               <div className="flex flex-col gap-2">
                 <div className="grid grid-cols-2 gap-2">
                   <motion.button
@@ -1301,7 +1536,10 @@ export default function App() {
         </section>
 
         {/* CENTER COLUMN: Interactive 3D-Tilting Seamless 4x2 Photobooth Strip */}
-        <section className="order-2 flex flex-col items-center justify-center">
+        <section
+          ref={stripSectionRef}
+          className="order-2 flex scroll-mt-3 flex-col items-center justify-center"
+        >
           <PhotoStrip
             mode={mode}
             leftPhotos={leftPhotos}
@@ -1314,6 +1552,7 @@ export default function App() {
             flashSlot={flashSlot}
             stream={stream}
             cameraError={cameraError}
+            isTogetherSession={isTogetherSession}
             onRetakeSlot={(side, idx) => void handleRetakeSlot(side, idx)}
             onUploadSlot={(side, idx, file) =>
               void handleUploadSlot(side, idx, file)
@@ -1377,7 +1616,9 @@ export default function App() {
 
               <p className="mt-4 text-base text-[#4D4A44]">{activeCue}</p>
 
-              {mode !== 'capturing-left' && mode !== 'capturing-right' && (
+              {mode !== 'capturing-left' &&
+                mode !== 'capturing-right' &&
+                mode !== 'capturing-together' && (
                 <div className="mt-6 flex items-center gap-2">
                   {POSE_LYRICS.map((lyric, idx) => (
                     <motion.button

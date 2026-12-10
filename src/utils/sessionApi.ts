@@ -69,6 +69,20 @@ export function extractSessionIdFromUrl(): string | null {
   return null;
 }
 
+function buildSupabaseHeaders(
+  extra: Record<string, string> = {},
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: SUPABASE_KEY,
+    ...extra,
+  };
+  // Legacy anon JWT keys use Bearer; newer sb_publishable_ keys only need apikey
+  if (SUPABASE_KEY.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${SUPABASE_KEY}`;
+  }
+  return headers;
+}
+
 function saveWindowNameSession(session: BoothSession): void {
   try {
     let map: Record<string, BoothSession> = {};
@@ -134,12 +148,10 @@ async function createSupabaseSession(
     };
     const res = await fetch(`${SUPABASE_URL}/rest/v1/booth_sessions`, {
       method: 'POST',
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
+      headers: buildSupabaseHeaders({
         'Content-Type': 'application/json',
         Prefer: 'return=minimal',
-      },
+      }),
       body: JSON.stringify(record),
     });
     if (!res.ok) {
@@ -182,10 +194,7 @@ async function fetchSupabaseSession(id: string): Promise<BoothSession | null> {
     const res = await fetch(
       `${SUPABASE_URL}/rest/v1/booth_sessions?id=eq.${encodeURIComponent(id)}&select=*`,
       {
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-        },
+        headers: buildSupabaseHeaders(),
       },
     );
     if (!res.ok) return null;
@@ -223,11 +232,9 @@ async function completeSupabaseSession(
       `${SUPABASE_URL}/rest/v1/booth_sessions?id=eq.${encodeURIComponent(id)}`,
       {
         method: 'PATCH',
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
+        headers: buildSupabaseHeaders({
           'Content-Type': 'application/json',
-        },
+        }),
         body: JSON.stringify({
           right_photos: rightPhotos,
           filter_id: filterId,

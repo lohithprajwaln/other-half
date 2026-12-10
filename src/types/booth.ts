@@ -1,6 +1,7 @@
 export type BoothMode =
   | 'landing'
   | 'capturing-left'
+  | 'capturing-together'
   | 'share-ready'
   | 'partner-waiting'
   | 'capturing-right'

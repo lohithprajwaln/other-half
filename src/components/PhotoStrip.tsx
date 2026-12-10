@@ -11,6 +11,8 @@ import {Camera, Eye, EyeOff, RotateCcw, Sparkles, Upload} from 'lucide-react';
 import {getFilterPreset, type BoothMode, type FilterId} from '../types/booth';
 import {PoseGuideOverlay} from './PoseGuideOverlay';
 
+export type SlotTargetSide = 'left' | 'right' | 'together';
+
 interface PhotoStripProps {
   mode: BoothMode;
   leftPhotos: (string | null)[];
@@ -18,14 +20,15 @@ interface PhotoStripProps {
   filterId: FilterId;
   showGuide: boolean;
   onToggleGuide: () => void;
-  activeSlot: {side: 'left' | 'right'; index: number} | null;
+  activeSlot: {side: SlotTargetSide; index: number} | null;
   countdown: number | null;
-  flashSlot: {side: 'left' | 'right'; index: number} | null;
+  flashSlot: {side: SlotTargetSide; index: number} | null;
   stream: MediaStream | null;
   cameraError: string | null;
-  onRetakeSlot: (side: 'left' | 'right', index: number) => void;
-  onUploadSlot: (side: 'left' | 'right', index: number, file: File) => void;
-  onUseDemoSlot: (side: 'left' | 'right', index: number) => void;
+  isTogetherSession?: boolean;
+  onRetakeSlot: (side: SlotTargetSide, index: number) => void;
+  onUploadSlot: (side: SlotTargetSide, index: number, file: File) => void;
+  onUseDemoSlot: (side: SlotTargetSide, index: number) => void;
 }
 
 export const StarMark: React.FC<{className?: string}> = ({
@@ -53,6 +56,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   flashSlot,
   stream,
   cameraError,
+  isTogetherSession = false,
   onRetakeSlot,
   onUploadSlot,
   onUseDemoSlot,
@@ -62,7 +66,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stripWrapRef = useRef<HTMLDivElement | null>(null);
   const pointerActiveRef = useRef(false);
-  const uploadTargetRef = useRef<{side: 'left' | 'right'; index: number} | null>(
+  const uploadTargetRef = useRef<{side: SlotTargetSide; index: number} | null>(
     null,
   );
 
@@ -85,6 +89,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
   const isCapturing =
     mode === 'capturing-left' ||
     mode === 'capturing-right' ||
+    mode === 'capturing-together' ||
     activeSlot !== null;
   const isPrinting = mode === 'printing';
 
@@ -159,13 +164,15 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     }
   }, [stream, activeSlot, mode]);
 
-  const activeSide: 'left' | 'right' | null =
+  const activeSide: SlotTargetSide | null =
     activeSlot?.side ??
-    (mode === 'capturing-left'
-      ? 'left'
-      : mode === 'capturing-right'
-        ? 'right'
-        : null);
+    (mode === 'capturing-together'
+      ? 'together'
+      : mode === 'capturing-left'
+        ? 'left'
+        : mode === 'capturing-right'
+          ? 'right'
+          : null);
 
   const activeCssFilter = getFilterPreset(filterId).cssFilter;
 
@@ -198,7 +205,7 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     rawY.set(0);
   };
 
-  const triggerUploadForSlot = (side: 'left' | 'right', index: number) => {
+  const triggerUploadForSlot = (side: SlotTargetSide, index: number) => {
     uploadTargetRef.current = {side, index};
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -214,15 +221,142 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
     }
   };
 
+  const renderTogetherRow = (rowIndex: number) => {
+    const isFlashing =
+      flashSlot?.side === 'together' && flashSlot?.index === rowIndex;
+
+    return (
+      <div
+        key={`together-${rowIndex}`}
+        data-slot-box={`together-${rowIndex}`}
+        className="relative col-span-2 aspect-[20/9] w-full overflow-hidden border border-[#111111] bg-[#181818] ring-2 ring-inset ring-[#111111]"
+      >
+        {stream && !cameraError ? (
+          <video
+            ref={attachVideoRef}
+            data-slot={`together-${rowIndex}`}
+            playsInline
+            muted
+            autoPlay
+            style={{filter: activeCssFilter}}
+            className="relative z-0 h-full w-full -scale-x-100 object-cover"
+          />
+        ) : (
+          <div className="relative z-10 flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
+            <Camera className="mb-1 h-5 w-5 text-white/80" />
+            <span className="text-xs font-medium leading-tight text-white/85">
+              {cameraError ? 'Camera off' : 'Starting...'}
+            </span>
+            <div className="relative z-30 mt-2 flex flex-wrap items-center justify-center gap-1.5">
+              <motion.button
+                type="button"
+                whileTap={{scale: 0.94}}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  triggerUploadForSlot('together', rowIndex);
+                }}
+                className="inline-flex min-h-[44px] items-center gap-1 bg-white px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD] cursor-pointer touch-manipulation"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>Upload</span>
+              </motion.button>
+              <motion.button
+                type="button"
+                whileTap={{scale: 0.94}}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onUseDemoSlot('together', rowIndex);
+                }}
+                className="inline-flex min-h-[44px] items-center gap-1 border border-white/50 bg-white/15 px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-white hover:bg-white/25 cursor-pointer touch-manipulation"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Demo</span>
+              </motion.button>
+            </div>
+          </div>
+        )}
+
+        {/* Dual Pose Guide Silhouettes across both halves */}
+        {showGuide && (
+          <div className="pointer-events-none absolute inset-0 z-10 grid grid-cols-2 gap-0">
+            <div className="relative h-full w-full overflow-hidden">
+              <PoseGuideOverlay poseIndex={rowIndex} side="left" />
+            </div>
+            <div className="relative h-full w-full overflow-hidden">
+              <PoseGuideOverlay poseIndex={rowIndex} side="right" />
+            </div>
+          </div>
+        )}
+
+        {/* Elastic Kinetic Countdown Digits (3, 2, 1) */}
+        <AnimatePresence mode="wait">
+          {countdown !== null && (
+            <motion.div
+              key={`cd-together-${rowIndex}-${countdown}`}
+              initial={{opacity: 0}}
+              animate={{opacity: 1}}
+              exit={{opacity: 0}}
+              className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/22"
+            >
+              <motion.span
+                initial={{scale: 1.9, rotate: -10, opacity: 0}}
+                animate={{scale: 1, rotate: 0, opacity: 1}}
+                exit={{scale: 0.65, rotate: 6, opacity: 0}}
+                transition={{type: 'spring', stiffness: 440, damping: 18}}
+                className="font-display text-[clamp(3.5rem,13vw,4.75rem)] font-bold leading-none text-white drop-shadow-[0_3px_14px_rgba(0,0,0,0.8)] tabular-nums"
+              >
+                {countdown}
+              </motion.span>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Quick Upload Option when camera is live */}
+        {stream && !cameraError && (
+          <motion.button
+            type="button"
+            whileTap={{scale: 0.94}}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              triggerUploadForSlot('together', rowIndex);
+            }}
+            title="Upload a photo instead"
+            aria-label={`Upload photo for together pose ${rowIndex + 1}`}
+            className="pointer-events-auto absolute bottom-1 right-1 z-30 inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 bg-[#111111]/88 px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#111111] cursor-pointer touch-manipulation"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>File</span>
+          </motion.button>
+        )}
+
+        {isFlashing && (
+          <div className="animate-shutter-flash pointer-events-none absolute inset-0 z-40 bg-white" />
+        )}
+      </div>
+    );
+  };
+
   const renderSlot = (side: 'left' | 'right', rowIndex: number) => {
     const photo = side === 'left' ? leftPhotos[rowIndex] : rightPhotos[rowIndex];
     const isActiveCapture =
       activeSlot?.side === side && activeSlot?.index === rowIndex;
     const isFlashing =
-      flashSlot?.side === side && flashSlot?.index === rowIndex;
+      (flashSlot?.side === side || flashSlot?.side === 'together') &&
+      flashSlot?.index === rowIndex;
+
+    const retakeTargetSide: SlotTargetSide = isTogetherSession ? 'together' : side;
+    // In Together mode, show one Retake button on the right half of the paired row
+    const showTogetherRetakeOnlyOnRight = isTogetherSession && side === 'left';
 
     const canRetake =
       Boolean(photo) &&
+      !showTogetherRetakeOnlyOnRight &&
       !isActiveCapture &&
       !isPrinting &&
       mode !== 'partner-waiting' &&
@@ -369,10 +503,10 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
                 onTouchStart={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onRetakeSlot(side, rowIndex);
+                  onRetakeSlot(retakeTargetSide, rowIndex);
                 }}
-                aria-label={`Retake ${side} pose ${rowIndex + 1}`}
-                data-retake-slot={`${side}-${rowIndex}`}
+                aria-label={`Retake ${retakeTargetSide} pose ${rowIndex + 1}`}
+                data-retake-slot={`${retakeTargetSide}-${rowIndex}`}
                 className="pointer-events-auto absolute bottom-1 right-1 z-30 inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 bg-[#111111]/90 px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-white shadow-sm transition-colors hover:bg-[#111111] cursor-pointer touch-manipulation"
               >
                 <RotateCcw className="h-3.5 w-3.5 shrink-0" />
@@ -421,7 +555,11 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
       {isCapturing && (
         <div className="relative z-20 mb-2.5 flex items-center justify-between px-0.5">
           <span className="font-mono text-sm font-medium uppercase tracking-wider text-[#5A5650] tabular-nums">
-            {activeSide === 'left' ? 'LEFT HALF' : 'RIGHT HALF'}
+            {activeSide === 'together'
+              ? 'TOGETHER · BOTH SIDES'
+              : activeSide === 'left'
+                ? 'LEFT HALF'
+                : 'RIGHT HALF'}
           </span>
           <motion.button
             type="button"
@@ -502,12 +640,16 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
         >
           {/* CRITICAL: gap-x-0 so left & right partner photos meet flush edge-to-edge */}
           <div className="grid grid-cols-2 gap-x-0 gap-y-2">
-            {[0, 1, 2, 3].map((rowIndex) => (
-              <React.Fragment key={rowIndex}>
-                {renderSlot('left', rowIndex)}
-                {renderSlot('right', rowIndex)}
-              </React.Fragment>
-            ))}
+            {[0, 1, 2, 3].map((rowIndex) =>
+              activeSlot?.side === 'together' && activeSlot?.index === rowIndex ? (
+                renderTogetherRow(rowIndex)
+              ) : (
+                <React.Fragment key={rowIndex}>
+                  {renderSlot('left', rowIndex)}
+                  {renderSlot('right', rowIndex)}
+                </React.Fragment>
+              ),
+            )}
           </div>
 
           {/* Editorial Strip Footing */}
@@ -517,7 +659,9 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
               other half
             </span>
             <span className="mt-1 font-mono text-xs tracking-[0.14em] text-[#5A5650]">
-              4 POSES · 1 SONG · 2 CITIES
+              {isTogetherSession
+                ? '4 POSES · 1 SONG · TOGETHER'
+                : '4 POSES · 1 SONG · 2 CITIES'}
             </span>
           </div>
         </motion.div>

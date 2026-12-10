@@ -200,6 +200,114 @@ export async function processUploadedFileRaw(file: File): Promise<string> {
   return canvas.toDataURL('image/jpeg', 0.84);
 }
 
+function splitWideCanvasIntoHalves(wideCanvas: HTMLCanvasElement): {
+  left: string;
+  right: string;
+} {
+  const leftCanvas = document.createElement('canvas');
+  leftCanvas.width = CELL_WIDTH;
+  leftCanvas.height = CELL_HEIGHT;
+  const lCtx = leftCanvas.getContext('2d');
+  if (lCtx) {
+    lCtx.drawImage(
+      wideCanvas,
+      0,
+      0,
+      CELL_WIDTH,
+      CELL_HEIGHT,
+      0,
+      0,
+      CELL_WIDTH,
+      CELL_HEIGHT,
+    );
+  }
+
+  const rightCanvas = document.createElement('canvas');
+  rightCanvas.width = CELL_WIDTH;
+  rightCanvas.height = CELL_HEIGHT;
+  const rCtx = rightCanvas.getContext('2d');
+  if (rCtx) {
+    rCtx.drawImage(
+      wideCanvas,
+      CELL_WIDTH,
+      0,
+      CELL_WIDTH,
+      CELL_HEIGHT,
+      0,
+      0,
+      CELL_WIDTH,
+      CELL_HEIGHT,
+    );
+  }
+
+  return {
+    left: leftCanvas.toDataURL('image/jpeg', 0.88),
+    right: rightCanvas.toDataURL('image/jpeg', 0.88),
+  };
+}
+
+/**
+ * Captures one wide (2:1 pair) live frame in Together mode and splits it cleanly
+ * down the exact center seam into seamless left & right 10:9 cells.
+ */
+export function captureTogetherFrameRaw(
+  video: HTMLVideoElement,
+  mirror = true,
+): {left: string; right: string} | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const wideCanvas = document.createElement('canvas');
+  wideCanvas.width = CELL_WIDTH * 2;
+  wideCanvas.height = CELL_HEIGHT;
+  const ctx = wideCanvas.getContext('2d');
+  if (!ctx) return null;
+
+  drawCover(
+    ctx,
+    video,
+    video.videoWidth,
+    video.videoHeight,
+    0,
+    0,
+    CELL_WIDTH * 2,
+    CELL_HEIGHT,
+    mirror,
+  );
+
+  return splitWideCanvasIntoHalves(wideCanvas);
+}
+
+export async function processUploadedFileTogether(
+  file: File,
+): Promise<{left: string; right: string}> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await loadImage(dataUrl);
+  const wideCanvas = document.createElement('canvas');
+  wideCanvas.width = CELL_WIDTH * 2;
+  wideCanvas.height = CELL_HEIGHT;
+  const ctx = wideCanvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+
+  drawCover(
+    ctx,
+    img,
+    img.naturalWidth || img.width,
+    img.naturalHeight || img.height,
+    0,
+    0,
+    CELL_WIDTH * 2,
+    CELL_HEIGHT,
+    false,
+  );
+
+  return splitWideCanvasIntoHalves(wideCanvas);
+}
+
 /**
  * Generates an editorial monochrome/color studio demo portrait frame when
  * camera hardware is unavailable or blocked in headless environments.
@@ -286,6 +394,16 @@ export function createDemoPoseFrame(
   return canvas.toDataURL('image/jpeg', 0.84);
 }
 
+export function createDemoPoseTogether(poseIndex: number): {
+  left: string;
+  right: string;
+} {
+  return {
+    left: createDemoPoseFrame('left', poseIndex),
+    right: createDemoPoseFrame('right', poseIndex),
+  };
+}
+
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -320,11 +438,17 @@ function drawEightPointStar(
 export async function renderCompositeStripCanvas(
   leftPhotos: (string | null)[],
   rightPhotos: (string | null)[],
-  options: {scale?: number; paperColor?: string; filterId?: FilterId} = {},
+  options: {
+    scale?: number;
+    paperColor?: string;
+    filterId?: FilterId;
+    footerLabel?: string;
+  } = {},
 ): Promise<HTMLCanvasElement> {
   const scale = options.scale ?? 1;
   const paperColor = options.paperColor ?? '#FAF8F5';
   const filterId = options.filterId ?? 'noir';
+  const footerLabel = options.footerLabel ?? '4 POSES  ·  1 SONG  ·  2 CITIES';
 
   const baseW = 900;
   const padX = 36;
@@ -417,7 +541,7 @@ export async function renderCompositeStripCanvas(
 
   ctx.fillStyle = '#5A5650';
   ctx.font = '500 13px "JetBrains Mono", monospace';
-  ctx.fillText('4 POSES  ·  1 SONG  ·  2 CITIES', baseW / 2, footerY + 106);
+  ctx.fillText(footerLabel, baseW / 2, footerY + 106);
 
   return canvas;
 }
@@ -426,10 +550,12 @@ export async function downloadCompositeStripPng(
   leftPhotos: (string | null)[],
   rightPhotos: (string | null)[],
   filterId: FilterId = 'noir',
+  footerLabel?: string,
 ): Promise<void> {
   const canvas = await renderCompositeStripCanvas(leftPhotos, rightPhotos, {
     scale: 1.5,
     filterId,
+    footerLabel,
   });
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob(resolve, 'image/png'),
