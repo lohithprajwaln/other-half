@@ -1,0 +1,6 @@
+{
+  "name": "other half",
+  "description": "A minimalist long-distance Christmas photobooth experience. 4 poses, 1 song, 2 cities.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
