@@ -8,12 +8,22 @@ const WINDOW_NAME_PREFIX = 'OTHER_HALF_SESSIONS:';
 const ALPHANUM =
   'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
 
-const SUPABASE_URL = (
-  import.meta.env.VITE_SUPABASE_URL as string | undefined
-)?.replace(/\/+$/, '');
-const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as
-  | string
-  | undefined;
+function cleanEnv(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/^["']|["']$/g, '');
+}
+
+const SUPABASE_URL = cleanEnv(
+  import.meta.env.VITE_SUPABASE_URL || import.meta.env.NEXT_PUBLIC_SUPABASE_URL,
+).replace(/\/+$/, '');
+
+const SUPABASE_KEY = cleanEnv(
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY,
+);
 
 function hasSupabaseConfig(): boolean {
   return Boolean(SUPABASE_URL && SUPABASE_KEY);
@@ -110,8 +120,8 @@ async function createSupabaseSession(
   id: string,
   leftPhotos: string[],
   filterId: FilterId,
-): Promise<BoothSession | null> {
-  if (!SUPABASE_URL || !SUPABASE_KEY) return null;
+): Promise<{session: BoothSession | null; error?: string}> {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return {session: null};
   try {
     const now = new Date().toISOString();
     const record = {
@@ -128,21 +138,41 @@ async function createSupabaseSession(
         apikey: SUPABASE_KEY,
         Authorization: `Bearer ${SUPABASE_KEY}`,
         'Content-Type': 'application/json',
-        Prefer: 'return=representation',
+        Prefer: 'return=minimal',
       },
       body: JSON.stringify(record),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const errJson = (await res.json()) as {
+          message?: string;
+          hint?: string;
+        };
+        detail = errJson.message || errJson.hint || detail;
+      } catch {
+        // Use statusText
+      }
+      return {session: null, error: `Supabase ${res.status}: ${detail}`};
+    }
     return {
-      id,
-      leftPhotos,
-      rightPhotos: null,
-      filterId,
-      createdAt: now,
-      updatedAt: now,
+      session: {
+        id,
+        leftPhotos,
+        rightPhotos: null,
+        filterId,
+        createdAt: now,
+        updatedAt: now,
+      },
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      session: null,
+      error:
+        err instanceof Error
+          ? `Supabase error: ${err.message}`
+          : 'Supabase network request failed',
+    };
   }
 }
 
@@ -214,28 +244,35 @@ async function completeSupabaseSession(
 export async function createBoothSession(
   leftPhotos: string[],
   filterId: FilterId,
-): Promise<{session: BoothSession; shareUrl: string; syncMode: SyncMode}> {
+): Promise<{
+  session: BoothSession;
+  shareUrl: string;
+  syncMode: SyncMode;
+  syncError?: string;
+}> {
   // Resize & compress each captured photo (max width 480px, JPEG quality 0.65)
   const compressed = await Promise.all(
     leftPhotos.map((src) => compressPhotoForShare(src, 480, 0.65)),
   );
   const shortId = generateShortSessionId(7);
+  let syncError: string | undefined;
 
   // 1. Try Supabase if configured
   if (hasSupabaseConfig()) {
-    const supaSession = await createSupabaseSession(
+    const supaResult = await createSupabaseSession(
       shortId,
       compressed,
       filterId,
     );
-    if (supaSession) {
-      saveLocalSession(supaSession);
+    if (supaResult.session) {
+      saveLocalSession(supaResult.session);
       return {
-        session: supaSession,
-        shareUrl: buildShortShareUrl(supaSession.id),
+        session: supaResult.session,
+        shareUrl: buildShortShareUrl(supaResult.session.id),
         syncMode: 'supabase',
       };
     }
+    syncError = supaResult.error;
   }
 
   // 2. Try Express backend endpoint (/api/sessions)
@@ -274,6 +311,7 @@ export async function createBoothSession(
     session: localSession,
     shareUrl: buildShortShareUrl(shortId),
     syncMode: 'local',
+    syncError,
   };
 }
 

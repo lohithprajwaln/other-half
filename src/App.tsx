@@ -90,6 +90,7 @@ export default function App() {
 
   const [copied, setCopied] = useState(false);
   const [syncMode, setSyncMode] = useState<SyncMode | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [savingSession, setSavingSession] = useState(false);
   const [show3DView, setShow3DView] = useState(false);
   const [previewPoseIndex, setPreviewPoseIndex] = useState(0);
@@ -394,6 +395,7 @@ export default function App() {
         setSessionId(result.session.id);
         setShareUrl(result.shareUrl);
         setSyncMode(result.syncMode);
+        setSyncError(result.syncError ?? null);
         setSavingSession(false);
         setMode('share-ready');
       } else {
@@ -1247,7 +1249,9 @@ export default function App() {
 
                 <p className="text-sm text-[#5A5650]">
                   {syncMode === 'local'
-                    ? 'Remote sync is unavailable right now — link works in this browser. Configure Supabase or run the app server for cross-device sharing.'
+                    ? syncError
+                      ? `Remote sync failed (${syncError}) — saved locally in this browser for now.`
+                      : 'Remote sync is unavailable right now — add VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY (or NEXT_PUBLIC_SUPABASE_*) and redeploy for cross-device sharing.'
                     : 'Synced across devices — send this short link to any phone or browser.'}
                 </p>
               </>
