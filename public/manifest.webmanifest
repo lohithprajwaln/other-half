@@ -1,0 +1,18 @@
+{
+  "name": "other half",
+  "short_name": "other half",
+  "description": "A minimalist long-distance Christmas photobooth experience. 4 poses, 1 song, 2 cities.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F3F0EC",
+  "theme_color": "#111111",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

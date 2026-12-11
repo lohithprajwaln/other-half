@@ -19,11 +19,8 @@ import {
 } from 'lucide-react';
 import {Booth3DStage} from './components/Booth3DStage';
 import {KineticHeadline, KineticLyric} from './components/KineticText';
-import {
-  PhotoStrip,
-  StarMark,
-  type SlotTargetSide,
-} from './components/PhotoStrip';
+import {PhotoStrip, type SlotTargetSide} from './components/PhotoStrip';
+import {OtherHalfBrandIcon, ShutterLoader} from './components/ShutterLoader';
 import {
   DEFAULT_UPLOADED_AUDIO_NAME,
   DEFAULT_UPLOADED_AUDIO_URL,
@@ -46,11 +43,14 @@ import {
   downloadCompositeStripPng,
   processUploadedFileRaw,
   processUploadedFileTogether,
+  shareCompositeStripPng,
 } from './utils/photoStrip';
 import {
+  buildShortShareUrl,
   completeBoothSession,
   createBoothSession,
   extractSessionIdFromUrl,
+  extractSessionViewFromUrl,
   fetchBoothSession,
   type SyncMode,
 } from './utils/sessionApi';
@@ -106,6 +106,8 @@ export default function App() {
   const [loadingSession, setLoadingSession] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [exportingPng, setExportingPng] = useState(false);
+  const [sharingPng, setSharingPng] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
@@ -128,21 +130,72 @@ export default function App() {
   filterIdRef.current = filterId;
   sessionIdRef.current = sessionId;
 
+  const stopAndResetAudio = useCallback((markPaused = true) => {
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore audio element pause/reset errors
+      }
+    }
+    if (markPaused) {
+      userPausedRef.current = true;
+    }
+    setIsAudioPlaying(false);
+  }, []);
+
+  // Immediately stop music when leaving tab, minimizing, navigating away, or unmounting
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopAndResetAudio(true);
+      }
+    };
+    const handlePageExit = () => {
+      stopAndResetAudio(true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
+      stopAndResetAudio(true);
+      if (objectUrlRef.current) {
+        try {
+          URL.revokeObjectURL(objectUrlRef.current);
+        } catch {
+          // Ignore revoke errors
+        }
+        objectUrlRef.current = null;
+      }
+    };
+  }, [stopAndResetAudio]);
+
   // Restore user-uploaded custom audio from IndexedDB if present
   useEffect(() => {
     let active = true;
     void loadUploadedAudioTrack().then((saved) => {
       if (!active || !saved) return;
-      const objUrl = URL.createObjectURL(saved.blob);
-      objectUrlRef.current = objUrl;
-      setAudioUrl(objUrl);
-      setAudioTrackName(saved.name);
+      try {
+        if (objectUrlRef.current) {
+          URL.revokeObjectURL(objectUrlRef.current);
+        }
+        const objUrl = URL.createObjectURL(saved.blob);
+        objectUrlRef.current = objUrl;
+        setAudioUrl(objUrl);
+        setAudioTrackName(saved.name);
+      } catch {
+        // Ignore object URL creation errors
+      }
     });
     return () => {
       active = false;
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-      }
     };
   }, []);
 
@@ -161,7 +214,7 @@ export default function App() {
       setIsAudioPlaying(false);
       return;
     }
-    if (userPausedRef.current) return;
+    if (userPausedRef.current || document.hidden) return;
 
     const tryPlay = () => {
       void audio
@@ -182,7 +235,7 @@ export default function App() {
     if (!needsPlayGesture || !audioUrl || userPausedRef.current) return;
     const unlock = () => {
       const audio = audioRef.current;
-      if (!audio || userPausedRef.current) return;
+      if (!audio || userPausedRef.current || document.hidden) return;
       void audio
         .play()
         .then(() => {
@@ -203,24 +256,36 @@ export default function App() {
     e.target.value = '';
     if (!file) return;
 
+    stopAndResetAudio(false);
     if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
+      try {
+        URL.revokeObjectURL(objectUrlRef.current);
+      } catch {
+        // Ignore revoke error
+      }
     }
-    const objUrl = URL.createObjectURL(file);
-    objectUrlRef.current = objUrl;
-    userPausedRef.current = false;
-    setAudioUrl(objUrl);
-    setAudioTrackName(file.name);
-    await saveUploadedAudioTrack(file);
 
-    const audio = audioRef.current;
-    if (audio) {
-      audio.src = objUrl;
-      audio.load();
-      void audio
-        .play()
-        .then(() => setNeedsPlayGesture(false))
-        .catch(() => setNeedsPlayGesture(true));
+    try {
+      const objUrl = URL.createObjectURL(file);
+      objectUrlRef.current = objUrl;
+      userPausedRef.current = false;
+      setAudioUrl(objUrl);
+      setAudioTrackName(file.name);
+      await saveUploadedAudioTrack(file);
+
+      const audio = audioRef.current;
+      if (audio) {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.src = objUrl;
+        audio.load();
+        void audio
+          .play()
+          .then(() => setNeedsPlayGesture(false))
+          .catch(() => setNeedsPlayGesture(true));
+      }
+    } catch {
+      setActionNotice('Could not load that audio file in this browser.');
     }
   };
 
@@ -239,18 +304,28 @@ export default function App() {
     } else {
       userPausedRef.current = true;
       audio.pause();
+      setIsAudioPlaying(false);
     }
   };
 
   const handleClearAudio = async () => {
     const audio = audioRef.current;
     if (audio) {
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // Ignore audio reset errors
+      }
     }
     if (objectUrlRef.current) {
-      URL.revokeObjectURL(objectUrlRef.current);
+      try {
+        URL.revokeObjectURL(objectUrlRef.current);
+      } catch {
+        // Ignore revoke error
+      }
       objectUrlRef.current = null;
     }
     userPausedRef.current = false;
@@ -283,6 +358,7 @@ export default function App() {
   useEffect(() => {
     const sid = extractSessionIdFromUrl();
     if (!sid) return;
+    const requestedView = extractSessionViewFromUrl();
 
     setLoadingSession(true);
     void fetchBoothSession(sid)
@@ -297,15 +373,31 @@ export default function App() {
         setSessionId(session.id);
         setSyncMode(fetchedSync);
         setLeftPhotos(session.leftPhotos);
+        leftPhotosRef.current = session.leftPhotos;
         if (session.filterId) {
           setFilterId(session.filterId);
         }
-        if (session.rightPhotos && session.rightPhotos.every(Boolean)) {
+
+        const hasCompleteRight = Boolean(
+          session.rightPhotos && session.rightPhotos.every(Boolean),
+        );
+        if (session.rightPhotos) {
           setRightPhotos(session.rightPhotos);
+          rightPhotosRef.current = session.rightPhotos;
+        }
+
+        if (hasCompleteRight || requestedView === 'final') {
+          setShareUrl(buildShortShareUrl(session.id, {view: 'final'}));
           setMode('final');
         } else {
+          setShareUrl(buildShortShareUrl(session.id));
           setMode('partner-waiting');
         }
+      })
+      .catch(() => {
+        setSessionError(
+          'Could not open this photobooth session. Check your connection and try again.',
+        );
       })
       .finally(() => {
         setLoadingSession(false);
@@ -458,6 +550,7 @@ export default function App() {
             side === 'left' ? completed : leftCompleted,
             filterIdRef.current,
           );
+          setShareUrl(buildShortShareUrl(activeSessionId, {view: 'final'}));
         }
         if (token !== captureTokenRef.current) {
           setSavingSession(false);
@@ -884,9 +977,14 @@ export default function App() {
     setActiveSlot(null);
     setCountdown(null);
     setSessionError(null);
+    setActionNotice(null);
     setIsTogetherSession(false);
-    if (window.location.search || window.location.hash) {
-      window.history.replaceState({}, '', window.location.pathname);
+    try {
+      if (window.location.search || window.location.hash) {
+        window.history.replaceState({}, '', window.location.pathname || '/');
+      }
+    } catch {
+      // Ignore history errors in restricted embedded contexts
     }
     setMode('landing');
   };
@@ -898,30 +996,39 @@ export default function App() {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2400);
     } catch {
-      const input = document.createElement('input');
-      input.value = shareUrl;
-      document.body.appendChild(input);
-      input.select();
-      document.execCommand('copy');
-      document.body.removeChild(input);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2400);
+      try {
+        const input = document.createElement('input');
+        input.value = shareUrl;
+        document.body.appendChild(input);
+        input.select();
+        document.execCommand('copy');
+        document.body.removeChild(input);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 2400);
+      } catch {
+        setActionNotice('Copy failed — select and copy the link manually.');
+      }
     }
   };
 
-  const handleCopyOrShareLink = async () => {
+  const handleCopyOrShareLink = async (isCompletedFinal = false) => {
     if (!shareUrl) return;
-    if (navigator.share) {
+    if (typeof navigator !== 'undefined' && navigator.share) {
       try {
         await navigator.share({
-          title: 'other half — Finish our Christmas photobooth strip',
-          text: 'I took my half of 4 poses. Open this link to finish yours!',
+          title: isCompletedFinal
+            ? 'other half — Our finished Christmas photobooth strip'
+            : 'other half — Finish our Christmas photobooth strip',
+          text: isCompletedFinal
+            ? 'Both halves are complete! Open this link to view and save our finished photobooth strip.'
+            : 'I took my half of 4 poses. Open this link to finish yours!',
           url: shareUrl,
         });
         setCopied(true);
         window.setTimeout(() => setCopied(false), 2400);
         return;
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         // Fall back to clipboard
       }
     }
@@ -930,18 +1037,50 @@ export default function App() {
 
   const handleSavePng = async () => {
     setExportingPng(true);
+    setActionNotice(null);
     try {
       const footerLabel = isTogetherSession
         ? '4 POSES  ·  1 SONG  ·  TOGETHER'
         : undefined;
-      await downloadCompositeStripPng(
+      const ok = await downloadCompositeStripPng(
         leftPhotos,
         rightPhotos,
         filterId,
         footerLabel,
       );
+      if (!ok) {
+        setActionNotice(
+          'Download blocked by browser — try Share / Save to Gallery.',
+        );
+      }
+    } catch {
+      setActionNotice('Could not prepare strip image. Please try again.');
     } finally {
       setExportingPng(false);
+    }
+  };
+
+  const handleShareToGallery = async () => {
+    setSharingPng(true);
+    setActionNotice(null);
+    try {
+      const footerLabel = isTogetherSession
+        ? '4 POSES  ·  1 SONG  ·  TOGETHER'
+        : undefined;
+      const outcome = await shareCompositeStripPng(
+        leftPhotos,
+        rightPhotos,
+        filterId,
+        footerLabel,
+      );
+      if (outcome === 'downloaded') {
+        setActionNotice('Saved PNG strip directly to your downloads.');
+        window.setTimeout(() => setActionNotice(null), 3000);
+      }
+    } catch {
+      setActionNotice('Could not share strip right now. Try Save This Strip.');
+    } finally {
+      setSharingPng(false);
     }
   };
 
@@ -1179,6 +1318,9 @@ export default function App() {
           leftPhotos={leftPhotos}
           rightPhotos={rightPhotos}
           filterId={filterId}
+          footerLabel={
+            isTogetherSession ? '4 POSES  ·  1 SONG  ·  TOGETHER' : undefined
+          }
           onSavePng={handleSavePng}
           onClose={() => setShow3DView(false)}
         />
@@ -1188,10 +1330,10 @@ export default function App() {
       <header className="relative z-10 flex items-center justify-between gap-2 border-b border-[#111111]/12 px-4 py-3 lg:hidden">
         <div className="flex items-center gap-2 shrink-0">
           <motion.div
-            animate={{rotate: [0, 8, -8, 0]}}
-            transition={{repeat: Infinity, duration: 4.5, ease: 'easeInOut'}}
+            whileTap={{scale: 0.94}}
+            className="flex items-center justify-center"
           >
-            <StarMark className="h-5 w-5 text-[#111111]" />
+            <OtherHalfBrandIcon className="h-7 w-7 text-[#111111]" />
           </motion.div>
           <span className="font-display text-2xl font-bold tracking-tight lowercase leading-none">
             other half
@@ -1256,12 +1398,10 @@ export default function App() {
         <section className="order-3 lg:order-1 flex flex-col items-start lg:max-w-[390px]">
           <div className="hidden lg:flex flex-col items-start mb-6">
             <motion.div
-              animate={{rotate: [0, 8, -8, 0]}}
-              transition={{repeat: Infinity, duration: 5, ease: 'easeInOut'}}
-              whileHover={{rotate: 22, scale: 1.08}}
+              whileHover={{rotate: 6, scale: 1.06}}
               className="cursor-pointer"
             >
-              <StarMark className="h-7 w-7 text-[#111111]" />
+              <OtherHalfBrandIcon className="h-9 w-9 text-[#111111]" />
             </motion.div>
             <span className="mt-2 font-display text-3xl font-bold tracking-tight lowercase leading-none">
               other half
@@ -1499,7 +1639,7 @@ export default function App() {
                   whileTap={{scale: 0.96}}
                   onClick={() => void handleSavePng()}
                   disabled={exportingPng}
-                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="h-5 w-5" />
                   <span>{exportingPng ? 'PREPARING...' : 'SAVE THIS STRIP'}</span>
@@ -1507,27 +1647,96 @@ export default function App() {
                 <motion.button
                   type="button"
                   whileTap={{scale: 0.96}}
-                  onClick={() => setShow3DView(true)}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  onClick={() => void handleShareToGallery()}
+                  disabled={sharingPng}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-white px-5 py-2.5 font-display text-lg font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Box className="h-5 w-5" />
-                  <span>3D KEEPSAKE</span>
+                  <Share2 className="h-4 w-4" />
+                  <span>
+                    {sharingPng ? 'OPENING...' : 'SHARE / SAVE TO GALLERY'}
+                  </span>
                 </motion.button>
                 <motion.button
                   type="button"
                   whileTap={{scale: 0.96}}
+                  onClick={() => setShow3DView(true)}
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Box className="h-5 w-5" />
+                  <span>3D KEEPSAKE</span>
+                </motion.button>
+
+                {shareUrl && (
+                  <div className="flex w-full flex-col gap-2 border border-[#111111]/25 bg-[#FAF8F5] p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs uppercase tracking-wider text-[#5A5650]">
+                        COMPLETED STRIP LINK
+                      </span>
+                      <span className="font-mono text-xs text-[#111111]">
+                        {syncMode === 'local' ? 'LOCAL' : 'READY TO VIEW'}
+                      </span>
+                    </div>
+                    <span className="truncate font-mono text-xs font-medium text-[#111111] select-all">
+                      {shareUrl}
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyOnly()}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 border border-[#111111] bg-white px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD] cursor-pointer"
+                      >
+                        {copied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            <span>COPIED ✓</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>COPY LINK</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyOrShareLink(true)}
+                        className="inline-flex min-h-[42px] items-center justify-center gap-1.5 bg-[#111111] px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#262626] cursor-pointer"
+                      >
+                        <Share2 className="h-3.5 w-3.5" />
+                        <span>SEND LINK</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {actionNotice && (
+                  <p className="font-mono text-xs text-[#5A5650]">
+                    {actionNotice}
+                  </p>
+                )}
+
+                <motion.button
+                  type="button"
+                  whileTap={{scale: 0.96}}
                   onClick={handleResetToStart}
-                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span>CLOSE</span>
                 </motion.button>
               </div>
             )}
 
-            {savingSession && (
-              <p className="font-mono text-sm text-[#5A5650]">
-                Saving frames to booth link...
-              </p>
+            {(loadingSession || savingSession) && (
+              <div className="mt-1 flex items-center border border-[#111111]/15 bg-[#FAF8F5] px-3.5 py-2.5">
+                <ShutterLoader
+                  compact
+                  label={
+                    loadingSession
+                      ? 'Opening booth session...'
+                      : 'Saving frames to link...'
+                  }
+                />
+              </div>
             )}
 
             {/* Mobile Audio Upload & Player Panel */}
@@ -1576,7 +1785,7 @@ export default function App() {
                 whileTap={{scale: 0.96}}
                 onClick={() => void handleSavePng()}
                 disabled={exportingPng}
-                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 bg-[#111111] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Download className="h-5 w-5" />
                 <span>{exportingPng ? 'EXPORTING...' : 'SAVE THIS STRIP'}</span>
@@ -1584,17 +1793,79 @@ export default function App() {
               <motion.button
                 type="button"
                 whileTap={{scale: 0.96}}
-                onClick={() => setShow3DView(true)}
-                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                onClick={() => void handleShareToGallery()}
+                disabled={sharingPng}
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 border border-[#111111] bg-white px-5 py-3 font-display text-lg font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Box className="h-5 w-5" />
-                <span>3D KEEPSAKE VIEW</span>
+                <Share2 className="h-5 w-5" />
+                <span>
+                  {sharingPng ? 'PREPARING...' : 'SHARE / SAVE TO GALLERY'}
+                </span>
               </motion.button>
               <motion.button
                 type="button"
                 whileTap={{scale: 0.96}}
+                onClick={() => setShow3DView(true)}
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2.5 border border-[#111111] bg-[#FAF8F5] px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Box className="h-5 w-5" />
+                <span>3D KEEPSAKE VIEW</span>
+              </motion.button>
+
+              {shareUrl && (
+                <div className="flex w-full flex-col gap-2 border border-[#111111]/25 bg-[#FAF8F5] p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs uppercase tracking-wider text-[#5A5650]">
+                      COMPLETED STRIP LINK
+                    </span>
+                    <span className="font-mono text-xs text-[#111111]">
+                      {syncMode === 'local' ? 'LOCAL' : 'READY TO VIEW'}
+                    </span>
+                  </div>
+                  <span className="truncate font-mono text-xs font-medium text-[#111111] select-all">
+                    {shareUrl}
+                  </span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyOnly()}
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 border border-[#111111] bg-white px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-[#111111] hover:bg-[#EAE5DD] cursor-pointer"
+                    >
+                      {copied ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          <span>COPIED ✓</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>COPY LINK</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyOrShareLink(true)}
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 bg-[#111111] px-3 py-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-white hover:bg-[#262626] cursor-pointer"
+                    >
+                      <Share2 className="h-3.5 w-3.5" />
+                      <span>SEND LINK</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {actionNotice && (
+                <p className="font-mono text-xs text-[#5A5650]">
+                  {actionNotice}
+                </p>
+              )}
+
+              <motion.button
+                type="button"
+                whileTap={{scale: 0.96}}
                 onClick={handleResetToStart}
-                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0"
+                className="inline-flex min-h-[52px] w-full items-center justify-center gap-2 border border-[#111111]/30 bg-transparent px-6 py-3 font-display text-xl font-bold uppercase tracking-wider text-[#111111] transition-colors hover:bg-[#EAE5DD] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>CLOSE</span>
               </motion.button>

@@ -546,28 +546,118 @@ export async function renderCompositeStripCanvas(
   return canvas;
 }
 
-export async function downloadCompositeStripPng(
+function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, base64] = dataUrl.split(',');
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], {type: mime});
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore cleanup error
+    }
+  }, 30000);
+}
+
+export async function renderCompositeStripPngBlob(
   leftPhotos: (string | null)[],
   rightPhotos: (string | null)[],
   filterId: FilterId = 'noir',
   footerLabel?: string,
-): Promise<void> {
+): Promise<Blob> {
   const canvas = await renderCompositeStripCanvas(leftPhotos, rightPhotos, {
     scale: 1.5,
     filterId,
     footerLabel,
   });
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, 'image/png'),
-  );
-  if (!blob) return;
 
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `other-half-christmas-${filterId}-${Date.now()}.png`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const blob = await new Promise<Blob | null>((resolve) => {
+    try {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
+
+  if (blob) return blob;
+  const fallbackDataUrl = canvas.toDataURL('image/png');
+  return dataUrlToBlob(fallbackDataUrl);
+}
+
+export async function downloadCompositeStripPng(
+  leftPhotos: (string | null)[],
+  rightPhotos: (string | null)[],
+  filterId: FilterId = 'noir',
+  footerLabel?: string,
+): Promise<boolean> {
+  try {
+    const blob = await renderCompositeStripPngBlob(
+      leftPhotos,
+      rightPhotos,
+      filterId,
+      footerLabel,
+    );
+    triggerBlobDownload(blob, `other-half-christmas-${filterId}-${Date.now()}.png`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function shareCompositeStripPng(
+  leftPhotos: (string | null)[],
+  rightPhotos: (string | null)[],
+  filterId: FilterId = 'noir',
+  footerLabel?: string,
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  const blob = await renderCompositeStripPngBlob(
+    leftPhotos,
+    rightPhotos,
+    filterId,
+    footerLabel,
+  );
+  const filename = `other-half-christmas-${filterId}-${Date.now()}.png`;
+
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const file = new File([blob], filename, {type: 'image/png'});
+      const canShareFiles =
+        typeof navigator.canShare === 'function'
+          ? navigator.canShare({files: [file]})
+          : true;
+      if (canShareFiles) {
+        await navigator.share({
+          files: [file],
+          title: 'other half — photobooth strip',
+        });
+        return 'shared';
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return 'cancelled';
+    }
+    // Fall back to direct file download if share sheet failed
+  }
+
+  triggerBlobDownload(blob, filename);
+  return 'downloaded';
 }

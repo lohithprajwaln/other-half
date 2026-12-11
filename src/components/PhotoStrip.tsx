@@ -10,6 +10,7 @@ import {
 import {Camera, Eye, EyeOff, RotateCcw, Sparkles, Upload} from 'lucide-react';
 import {getFilterPreset, type BoothMode, type FilterId} from '../types/booth';
 import {PoseGuideOverlay} from './PoseGuideOverlay';
+import {ShutterLoader} from './ShutterLoader';
 
 export type SlotTargetSide = 'left' | 'right' | 'together';
 
@@ -243,10 +244,16 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
           />
         ) : (
           <div className="relative z-10 flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
-            <Camera className="mb-1 h-5 w-5 text-white/80" />
-            <span className="text-xs font-medium leading-tight text-white/85">
-              {cameraError ? 'Camera off' : 'Starting...'}
-            </span>
+            {cameraError ? (
+              <>
+                <Camera className="mb-1 h-5 w-5 text-white/80" />
+                <span className="text-xs font-medium leading-tight text-white/85">
+                  Camera off
+                </span>
+              </>
+            ) : (
+              <ShutterLoader compact variant="light" label="Starting..." />
+            )}
             <div className="relative z-30 mt-2 flex flex-wrap items-center justify-center gap-1.5">
               <motion.button
                 type="button"
@@ -399,10 +406,16 @@ export const PhotoStrip: React.FC<PhotoStripProps> = ({
               />
             ) : (
               <div className="relative z-10 flex h-full w-full flex-col items-center justify-center bg-[#181818] p-2 text-center text-white">
-                <Camera className="mb-1 h-5 w-5 text-white/80" />
-                <span className="text-xs font-medium leading-tight text-white/85">
-                  {cameraError ? 'Camera off' : 'Starting...'}
-                </span>
+                {cameraError ? (
+                  <>
+                    <Camera className="mb-1 h-5 w-5 text-white/80" />
+                    <span className="text-xs font-medium leading-tight text-white/85">
+                      Camera off
+                    </span>
+                  </>
+                ) : (
+                  <ShutterLoader compact variant="light" label="Starting..." />
+                )}
                 <div className="relative z-30 mt-2 flex flex-wrap items-center justify-center gap-1.5">
                   <motion.button
                     type="button"

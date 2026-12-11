@@ -31,40 +31,80 @@ function hasSupabaseConfig(): boolean {
 
 export function generateShortSessionId(length = 7): string {
   let out = '';
-  const bytes = new Uint8Array(length);
-  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
+  const alphabetLen = ALPHANUM.length;
+  const maxValidByte = 256 - (256 % alphabetLen);
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const buf = new Uint8Array(length * 2);
+    while (out.length < length) {
+      cryptoObj.getRandomValues(buf);
+      for (let i = 0; i < buf.length && out.length < length; i++) {
+        const byte = buf[i];
+        if (byte < maxValidByte) {
+          out += ALPHANUM[byte % alphabetLen];
+        }
+      }
     }
+    return out;
   }
-  for (let i = 0; i < length; i++) {
-    out += ALPHANUM[bytes[i] % ALPHANUM.length];
+
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID().replace(/-/g, '').slice(0, length);
   }
-  return out;
+
+  // Deterministic timestamp/counter fallback if Web Crypto is unavailable
+  const fallback = Date.now().toString(36).toUpperCase();
+  return fallback.padStart(length, 'X').slice(-length);
 }
 
-export function buildShortShareUrl(id: string): string {
-  const url = new URL(window.location.origin + window.location.pathname);
-  url.search = `?session=${encodeURIComponent(id)}`;
-  url.hash = '';
-  return url.toString();
+export function buildShortShareUrl(
+  id: string,
+  options?: {view?: 'final'},
+): string {
+  try {
+    const url = new URL('/', window.location.origin);
+    url.searchParams.set('s', id);
+    if (options?.view === 'final') {
+      url.searchParams.set('view', 'final');
+    }
+    url.hash = '';
+    return url.toString();
+  } catch {
+    const viewSuffix = options?.view === 'final' ? '&view=final' : '';
+    return `/?s=${encodeURIComponent(id)}${viewSuffix}`;
+  }
 }
 
 export function extractSessionIdFromUrl(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const fromQuery = params.get('session') || params.get('s');
-  if (fromQuery && fromQuery.trim()) {
-    return fromQuery.trim();
-  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get('session') || params.get('s');
+    if (fromQuery && fromQuery.trim()) {
+      return fromQuery.trim();
+    }
 
-  const hash = window.location.hash;
-  if (hash.startsWith('#session=')) {
-    return decodeURIComponent(hash.slice('#session='.length)).trim() || null;
+    const hash = window.location.hash;
+    if (hash.startsWith('#session=')) {
+      return decodeURIComponent(hash.slice('#session='.length)).trim() || null;
+    }
+    if (hash.startsWith('#s=')) {
+      const raw = hash.slice('#s='.length).split('&')[0];
+      return decodeURIComponent(raw).trim() || null;
+    }
+  } catch {
+    // Ignore malformed URL parameters
   }
-  if (hash.startsWith('#s=')) {
-    return decodeURIComponent(hash.slice('#s='.length)).trim() || null;
+  return null;
+}
+
+export function extractSessionViewFromUrl(): 'final' | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'final') return 'final';
+    if (window.location.hash.includes('view=final')) return 'final';
+  } catch {
+    // Ignore malformed URL parameters
   }
   return null;
 }

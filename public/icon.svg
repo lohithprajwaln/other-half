@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#F3F0EC"/>
+  <!-- Top compact camera viewfinder & shutter iris -->
+  <rect x="14" y="10" width="36" height="19" rx="3" stroke="#111111" stroke-width="2.5" fill="#FAF8F5"/>
+  <path d="M24 10L26.5 6.5H37.5L40 10" stroke="#111111" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="19.5" r="5.5" stroke="#111111" stroke-width="2.2"/>
+  <circle cx="32" cy="19.5" r="1.8" fill="#111111"/>
+  <circle cx="43.5" cy="15" r="1.5" fill="#111111"/>
+  <!-- Joined zero-gap 4x2 photobooth strip emerging below -->
+  <rect x="20" y="29" width="24" height="28" stroke="#111111" stroke-width="2.4" fill="#FAF8F5"/>
+  <!-- Zero-gap seam & horizontal frame dividers -->
+  <line x1="32" y1="29" x2="32" y2="51" stroke="#111111" stroke-width="1.4" stroke-dasharray="2 2"/>
+  <line x1="20" y1="36.5" x2="44" y2="36.5" stroke="#111111" stroke-width="1.6"/>
+  <line x1="20" y1="44" x2="44" y2="44" stroke="#111111" stroke-width="1.6"/>
+  <line x1="20" y1="51" x2="44" y2="51" stroke="#111111" stroke-width="1.8"/>
+  <!-- Mini signature star in strip footing -->
+  <path d="M32 52.3L32.7 53.7L34.2 53.3L33.2 54.4L34.3 55.4L32.8 55.3L33 56.7L32 55.6L31 56.7L31.2 55.3L29.7 55.4L30.8 54.4L29.8 53.3L31.3 53.7L32 52.3Z" fill="#111111"/>
+</svg>

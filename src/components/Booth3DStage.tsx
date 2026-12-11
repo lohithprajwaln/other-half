@@ -2,14 +2,27 @@ import React, {useEffect, useRef, useState} from 'react';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
-import {ChevronDown, ChevronUp, Download, RotateCcw, X} from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Download,
+  Film,
+  Image as ImageIcon,
+  RotateCcw,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import type {FilterId} from '../types/booth';
+import {encodeFramesToGifBlob} from '../utils/gifEncoder';
 import {renderCompositeStripCanvas} from '../utils/photoStrip';
+import {OtherHalfBrandIcon, ShutterLoader} from './ShutterLoader';
 
 interface Booth3DStageProps {
   leftPhotos: (string | null)[];
   rightPhotos: (string | null)[];
   filterId: FilterId;
+  footerLabel?: string;
   onSavePng: () => void;
   onClose: () => void;
 }
@@ -93,6 +106,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
   leftPhotos,
   rightPhotos,
   filterId,
+  footerLabel,
   onSavePng,
   onClose,
 }) => {
@@ -101,6 +115,10 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
   const [paperFinish, setPaperFinish] = useState<PaperFinish>('matte');
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [contextLost, setContextLost] = useState(false);
+  const [exportingMotion, setExportingMotion] = useState<
+    'video' | 'gif' | null
+  >(null);
+  const [motionNotice, setMotionNotice] = useState<string | null>(null);
 
   const presetRef = useRef<CameraPreset>('angle');
   const transitionActiveRef = useRef<boolean>(true);
@@ -108,6 +126,10 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
   const stripMatRef = useRef<THREE.MeshPhysicalMaterial | null>(null);
   const stripTexRef = useRef<THREE.CanvasTexture | null>(null);
   const triggerRenderRef = useRef<(() => void) | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const zoomControlRef = useRef<((factor: number) => void) | null>(null);
+  const resetViewRef = useRef<(() => void) | null>(null);
+  const exportingMotionRef = useRef(false);
 
   useEffect(() => {
     presetRef.current = preset;
@@ -147,18 +169,29 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
+    const initialAspect = width / Math.max(1, height);
+    const initialAspectScale =
+      initialAspect < 0.85
+        ? Math.min(1.6, 0.88 / Math.max(initialAspect, 0.42))
+        : 1;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0xf3f0ec);
     scene.fog = new THREE.FogExp2(0xf3f0ec, 0.045);
 
-    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
-    camera.position.set(2.4, 2.35, 5.1);
+    const camera = new THREE.PerspectiveCamera(38, initialAspect, 0.1, 60);
+    camera.position.set(
+      2.8 * initialAspectScale,
+      2.55,
+      6.2 * initialAspectScale,
+    );
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
     });
+    rendererRef.current = renderer;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -496,6 +529,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
       scale: 1,
       paperColor: '#FAF8F5',
       filterId,
+      footerLabel,
     }).then((stripCanvas) => {
       if (disposed) return;
       const tex = new THREE.CanvasTexture(stripCanvas);
@@ -511,15 +545,37 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
-    controls.minDistance = 2.4;
-    controls.maxDistance = 8.4;
+    controls.minDistance = 2.2;
+    controls.maxDistance = 14;
     controls.maxPolarAngle = Math.PI * 0.53;
-    controls.target.set(0, 1.9, 0.1);
+    controls.target.set(0, 1.85, 0.1);
     controls.update();
 
     controls.addEventListener('start', () => {
       transitionActiveRef.current = false;
     });
+
+    zoomControlRef.current = (factor: number) => {
+      transitionActiveRef.current = false;
+      const offset = _vec3.copy(camera.position).sub(controls.target);
+      const dist = offset.length();
+      const nextDist = THREE.MathUtils.clamp(
+        dist * factor,
+        controls.minDistance,
+        controls.maxDistance,
+      );
+      if (dist > 0.0001) {
+        offset.multiplyScalar(nextDist / dist);
+        camera.position.copy(controls.target).add(offset);
+        controls.update();
+      }
+    };
+
+    resetViewRef.current = () => {
+      presetRef.current = 'angle';
+      setPreset('angle');
+      transitionActiveRef.current = true;
+    };
 
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -528,10 +584,30 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
     const clock = new THREE.Clock();
     let frameId = 0;
 
-    function getPresetTargets(p: CameraPreset): {pos: [number, number, number]; target: [number, number, number]} {
-      if (p === 'front') return {pos: [0, 1.95, 5.2], target: [0, 1.85, 0.15]};
-      if (p === 'strip') return {pos: [0.35, 1.72, 3.05], target: [0, 1.66, 0.25]};
-      return {pos: [2.3, 2.35, 4.9], target: [0, 1.88, 0.1]};
+    function getPresetTargets(p: CameraPreset): {
+      pos: [number, number, number];
+      target: [number, number, number];
+    } {
+      const aspect = camera.aspect || 1;
+      const aspectScale =
+        aspect < 0.85 ? Math.min(1.6, 0.88 / Math.max(aspect, 0.42)) : 1;
+
+      if (p === 'front') {
+        return {
+          pos: [0, 2.05, 6.4 * aspectScale],
+          target: [0, 1.82, 0.15],
+        };
+      }
+      if (p === 'strip') {
+        return {
+          pos: [0.38 * aspectScale, 1.72, 3.65 * aspectScale],
+          target: [0, 1.66, 0.25],
+        };
+      }
+      return {
+        pos: [2.8 * aspectScale, 2.55, 6.2 * aspectScale],
+        target: [0, 1.85, 0.1],
+      };
     }
 
     function afterDraw(cb: () => void): void {
@@ -626,6 +702,9 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
 
     return () => {
       disposed = true;
+      rendererRef.current = null;
+      zoomControlRef.current = null;
+      resetViewRef.current = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
@@ -647,10 +726,168 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [leftPhotos, rightPhotos, filterId]);
+  }, [leftPhotos, rightPhotos, filterId, footerLabel]);
 
   const handleReprint = () => {
     dispenseProgressRef.current = 0.05;
+  };
+
+  const deliverBlobFile = async (blob: Blob, filename: string, title: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        const file = new File([blob], filename, {type: blob.type});
+        const canShareFiles =
+          typeof navigator.canShare === 'function'
+            ? navigator.canShare({files: [file]})
+            : false;
+        if (canShareFiles) {
+          await navigator.share({files: [file], title});
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore cleanup error
+      }
+    }, 30000);
+  };
+
+  const handleExportVideo = async () => {
+    if (exportingMotionRef.current) return;
+    const canvas = rendererRef.current?.domElement;
+    if (
+      !canvas ||
+      typeof canvas.captureStream !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setMotionNotice(
+        'Video recording is unavailable in this browser — try Save GIF instead.',
+      );
+      return;
+    }
+
+    const mimeCandidates = [
+      'video/mp4;codecs=avc1',
+      'video/mp4',
+      'video/webm;codecs=vp9',
+      'video/webm',
+    ];
+    const mimeType =
+      mimeCandidates.find((type) => MediaRecorder.isTypeSupported(type)) ?? '';
+
+    exportingMotionRef.current = true;
+    setExportingMotion('video');
+    setMotionNotice(null);
+    dispenseProgressRef.current = 0.04;
+
+    let stream: MediaStream | null = null;
+    try {
+      stream = canvas.captureStream(30);
+      const recorder = mimeType
+        ? new MediaRecorder(stream, {
+            mimeType,
+            videoBitsPerSecond: 3_000_000,
+          })
+        : new MediaRecorder(stream);
+
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      };
+
+      const recordedBlob = await new Promise<Blob>((resolve, reject) => {
+        recorder.onstop = () => {
+          const outType = recorder.mimeType || mimeType || 'video/webm';
+          resolve(new Blob(chunks, {type: outType}));
+        };
+        recorder.onerror = () =>
+          reject(new Error('Could not capture 3D video stream.'));
+        recorder.start(150);
+        window.setTimeout(() => {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+        }, 3200);
+      });
+
+      const ext = recordedBlob.type.includes('mp4') ? 'mp4' : 'webm';
+      await deliverBlobFile(
+        recordedBlob,
+        `other-half-3d-${Date.now()}.${ext}`,
+        'other half — 3D Keepsake Video',
+      );
+    } catch {
+      setMotionNotice(
+        'Could not record 3D video on this device — try Save GIF instead.',
+      );
+    } finally {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      exportingMotionRef.current = false;
+      setExportingMotion(null);
+    }
+  };
+
+  const handleExportGif = async () => {
+    if (exportingMotionRef.current) return;
+    const glCanvas = rendererRef.current?.domElement;
+    if (!glCanvas || glCanvas.width === 0 || glCanvas.height === 0) {
+      setMotionNotice('3D canvas is still warming up. Please try again.');
+      return;
+    }
+
+    exportingMotionRef.current = true;
+    setExportingMotion('gif');
+    setMotionNotice(null);
+    dispenseProgressRef.current = 0.04;
+
+    try {
+      const targetW = Math.min(340, glCanvas.width);
+      const rawH = Math.round((glCanvas.height / glCanvas.width) * targetW);
+      const targetH = Math.max(2, rawH % 2 === 0 ? rawH : rawH + 1);
+
+      const offscreen = document.createElement('canvas');
+      offscreen.width = targetW;
+      offscreen.height = targetH;
+      const ctx = offscreen.getContext('2d', {willReadFrequently: true});
+      if (!ctx) throw new Error('2D canvas unavailable');
+
+      const frames: ImageData[] = [];
+      const totalFrames = 24;
+      for (let i = 0; i < totalFrames; i++) {
+        ctx.drawImage(glCanvas, 0, 0, targetW, targetH);
+        frames.push(ctx.getImageData(0, 0, targetW, targetH));
+        await new Promise((r) => window.setTimeout(r, 105));
+      }
+
+      const gifBlob = encodeFramesToGifBlob(frames, 10);
+      await deliverBlobFile(
+        gifBlob,
+        `other-half-3d-${Date.now()}.gif`,
+        'other half — 3D Keepsake GIF',
+      );
+    } catch {
+      setMotionNotice('Could not encode animated GIF. Try Save PNG.');
+    } finally {
+      exportingMotionRef.current = false;
+      setExportingMotion(null);
+    }
   };
 
   return (
@@ -685,7 +922,8 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
 
       {/* Minimal Top Bar */}
       <div className="pointer-events-none fixed top-0 left-0 right-0 z-10 flex items-center justify-between px-4 py-4 sm:px-8 pt-[max(1rem,env(safe-area-inset-top))]">
-        <div className="pointer-events-auto flex items-center gap-3 bg-[#F3F0EC]/95 border border-[#111111]/15 px-3.5 py-2">
+        <div className="pointer-events-auto flex items-center gap-2.5 bg-[#F3F0EC]/95 border border-[#111111]/15 px-3.5 py-2">
+          <OtherHalfBrandIcon className="h-6 w-6 text-[#111111]" />
           <span className="font-display text-xl font-bold tracking-tight text-[#111111]">
             other half
           </span>
@@ -697,7 +935,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 border border-[#111111] bg-[#111111] px-4 py-2 text-xs font-semibold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0"
+          className="pointer-events-auto inline-flex min-h-[44px] items-center gap-2 border border-[#111111] bg-[#111111] px-4 py-2 text-xs font-semibold uppercase tracking-wider text-white transition-colors hover:bg-[#262626] whitespace-nowrap shrink-0 cursor-pointer"
         >
           <X className="h-4 w-4" />
           <span>Back to 2D</span>
@@ -705,12 +943,12 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
       </div>
 
       {/* Collapsible Bottom Control Dock (Solid surface, no backdrop-filter over WebGL) */}
-      <div className="fixed bottom-4 left-1/2 z-10 w-[min(780px,94vw)] -translate-x-1/2 pb-[env(safe-area-inset-bottom)]">
+      <div className="fixed bottom-4 left-1/2 z-10 w-[min(860px,95vw)] -translate-x-1/2 pb-[env(safe-area-inset-bottom)]">
         <div className="flex justify-center">
           <button
             type="button"
             onClick={() => setDockCollapsed((v) => !v)}
-            className="inline-flex min-h-[36px] items-center gap-1.5 border border-b-0 border-[#111111]/20 bg-[#F3F0EC]/95 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#111111] hover:bg-white transition-colors"
+            className="inline-flex min-h-[36px] items-center gap-1.5 border border-b-0 border-[#111111]/20 bg-[#F3F0EC]/95 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#111111] hover:bg-white transition-colors cursor-pointer"
           >
             {dockCollapsed ? (
               <>
@@ -728,7 +966,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
 
         {!dockCollapsed && (
           <div className="border border-[#111111]/20 bg-[#F3F0EC]/95 p-3 sm:px-4 sm:py-3">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               {/* Camera Angles */}
               <div className="flex items-center gap-1">
                 {(
@@ -742,7 +980,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
                     key={key}
                     type="button"
                     onClick={() => setPreset(key)}
-                    className={`min-h-[40px] px-3 py-1.5 text-xs font-medium uppercase tracking-wide transition-colors whitespace-nowrap shrink-0 ${
+                    className={`min-h-[40px] px-2.5 sm:px-3 py-1.5 text-xs font-medium uppercase tracking-wide transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       preset === key
                         ? 'bg-[#111111] text-white'
                         : 'bg-white/80 text-[#111111] border border-[#111111]/15 hover:bg-white'
@@ -751,6 +989,36 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
                     {label}
                   </button>
                 ))}
+              </div>
+
+              {/* Camera Zoom & Reset */}
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => zoomControlRef.current?.(1.18)}
+                  aria-label="Zoom out 3D camera"
+                  className="inline-flex min-h-[40px] items-center gap-1 border border-[#111111]/15 bg-white/85 px-2.5 py-1.5 text-xs font-medium uppercase tracking-wide text-[#111111] hover:bg-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Zoom Out</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => zoomControlRef.current?.(0.84)}
+                  aria-label="Zoom in 3D camera"
+                  className="inline-flex min-h-[40px] items-center gap-1 border border-[#111111]/15 bg-white/85 px-2.5 py-1.5 text-xs font-medium uppercase tracking-wide text-[#111111] hover:bg-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Zoom In</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resetViewRef.current?.()}
+                  aria-label="Reset 3D camera"
+                  className="inline-flex min-h-[40px] items-center gap-1 border border-[#111111]/15 bg-white/85 px-2.5 py-1.5 text-xs font-medium uppercase tracking-wide text-[#111111] hover:bg-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>Reset</span>
+                </button>
               </div>
 
               {/* Paper Finish */}
@@ -765,7 +1033,7 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
                     key={key}
                     type="button"
                     onClick={() => setPaperFinish(key)}
-                    className={`min-h-[40px] px-3 py-1.5 text-xs font-medium uppercase tracking-wide transition-colors whitespace-nowrap shrink-0 ${
+                    className={`min-h-[40px] px-2.5 sm:px-3 py-1.5 text-xs font-medium uppercase tracking-wide transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       paperFinish === key
                         ? 'bg-[#111111] text-white'
                         : 'bg-white/80 text-[#111111] border border-[#111111]/15 hover:bg-white'
@@ -777,25 +1045,67 @@ export const Booth3DStage: React.FC<Booth3DStageProps> = ({
               </div>
 
               {/* Actions */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleReprint}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#111111]/25 bg-white px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-[#111111] hover:bg-[#EAE5DD] transition-colors whitespace-nowrap shrink-0"
+                  disabled={exportingMotion !== null}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#111111]/25 bg-white px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wide text-[#111111] hover:bg-[#EAE5DD] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                   <span>Reprint</span>
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handleExportVideo()}
+                  disabled={exportingMotion !== null}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#111111] bg-white px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wide text-[#111111] hover:bg-[#EAE5DD] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Film className="h-3.5 w-3.5" />
+                  <span>
+                    {exportingMotion === 'video' ? 'Recording...' : 'Save Video'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportGif()}
+                  disabled={exportingMotion !== null}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 border border-[#111111] bg-white px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wide text-[#111111] hover:bg-[#EAE5DD] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <ImageIcon className="h-3.5 w-3.5" />
+                  <span>
+                    {exportingMotion === 'gif' ? 'Making GIF...' : 'Save GIF'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={onSavePng}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 bg-[#111111] px-3.5 py-1.5 text-xs font-semibold uppercase tracking-wide text-white hover:bg-[#262626] transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 bg-[#111111] px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-white hover:bg-[#262626] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="h-3.5 w-3.5" />
                   <span>Save PNG</span>
                 </button>
               </div>
             </div>
+
+            {exportingMotion && (
+              <div className="mt-2.5 flex items-center justify-center border-t border-[#111111]/12 pt-2">
+                <ShutterLoader
+                  compact
+                  label={
+                    exportingMotion === 'video'
+                      ? 'Recording 3D print motion...'
+                      : 'Encoding 3D animated GIF...'
+                  }
+                />
+              </div>
+            )}
+
+            {motionNotice && (
+              <p className="mt-2 text-center font-mono text-xs text-[#5A5650]">
+                {motionNotice}
+              </p>
+            )}
           </div>
         )}
       </div>
